@@ -83,6 +83,45 @@ describe("test bank isolation", () => {
 		} finally { fs.rmSync(base, { recursive: true, force: true }); }
 	});
 
+	/** A live session appends usage events while the suite runs; that is not a leak, * but rewriting or removing a log is. */
+	it.each([["appended", "clean"], ["created", "clean"], ["rewritten", "leak"], ["truncated", "leak"], ["deleted", "leak"]])(
+		"treats a %s session log as %s", (mode: string, verdict: string) => {
+			const base = fs.mkdtempSync(path.join(os.tmpdir(), "memory-guard-log-"));
+			const bank = path.join(base, "bank"), log = path.join(bank, "logs", "usage-2099-01.jsonl");
+			try {
+				fs.mkdirSync(path.join(bank, "logs"), { recursive: true });
+				fs.writeFileSync(log, '{"t":1,"e":{"kind":"session","mode":"start"}}\n{"t":2,"e":{"kind":"session","mode":"end"}}\n');
+				const check = guardBank(bank);
+				if (mode === "appended") fs.appendFileSync(log, '{"t":3,"e":{"kind":"session","mode":"start"}}\n');
+				if (mode === "created") fs.writeFileSync(path.join(bank, "logs", "usage-2099-02.jsonl"), '{"t":1}\n');
+				if (mode === "rewritten") fs.writeFileSync(log, '{"t":1,"e":{"kind":"session","mode":"end"}}\n{"t":2,"e":{"kind":"session","mode":"end"}}\n');
+				if (mode === "truncated") fs.writeFileSync(log, '{"t":1,"e":{"kind":"session","mode":"start"}}\n');
+				if (mode === "deleted") fs.unlinkSync(log);
+				if (verdict === "clean") expect(check).not.toThrow();
+				else expect(check).toThrow(/bank isolation leak/);
+			} finally { fs.rmSync(base, { recursive: true, force: true }); }
+		},
+	);
+
+	it("skips log checks only for logs, when maintenance is declared", () => {
+		const base = fs.mkdtempSync(path.join(os.tmpdir(), "memory-guard-allowlogs-"));
+		const bank = path.join(base, "bank"), log = path.join(bank, "logs", "usage-2099-01.jsonl");
+		const note = path.join(bank, "knowledge", "note.md");
+		const message = (check: () => void) => { try { check(); } catch (error) { return String(error); } return ""; };
+		try {
+			fs.mkdirSync(path.join(bank, "logs"), { recursive: true });
+			fs.mkdirSync(path.join(bank, "knowledge"), { recursive: true });
+			fs.writeFileSync(log, '{"t":1}\n'); fs.writeFileSync(note, "original");
+			const allowed = guardBank(bank, { allowLogs: true }), strict = guardBank(bank);
+			fs.writeFileSync(log, ""); // deliberate rewrite, as log maintenance does
+			fs.writeFileSync(note, "clobbered");
+			const withOptOut = message(allowed), without = message(strict);
+			expect(withOptOut).toMatch(/knowledge/); // a knowledge write is still a leak
+			expect(withOptOut).not.toMatch(/logs[\\/]usage/); // the log rewrite is not in the path list
+			expect(without).toMatch(/logs[\\/]usage-2099-01\.jsonl/); // without it, the log is
+		} finally { fs.rmSync(base, { recursive: true, force: true }); }
+	});
+
 	it.each([false, true])("global setup protects original banks with explicit override=%s", (override) => {
 		const base = fs.mkdtempSync(path.join(os.tmpdir(), "memory-global-check-"));
 		const home = path.join(base, "original-home"), originalBank = path.join(home, ".pi", "memory3"), explicit = path.join(base, "explicit-bank");
