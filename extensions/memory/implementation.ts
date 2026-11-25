@@ -23,7 +23,7 @@
  *   history/daily/          — archived dailyContext by date
  */
 
-import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import * as fs from "node:fs";
@@ -48,6 +48,7 @@ import {
 } from "./usage-log.js";
 import { TopicContext, selectContext } from "./retrieval.js";
 import { archiveReason, auditCarryForward } from "./maintenance.js";
+import { MemoryReviewer } from "./review.js";
 import { describeScope, detectScope, scopeFolders, scopeLabel, scopeReason } from "./scope.js";
 import { RevisionStore, internalPath } from "./revisions.js";
 import { changeSetting, parseSettings, settingsLines, SETTING_SPECS, type RuntimeSettings } from "./settings.js";
@@ -719,6 +720,13 @@ async function searchBank(query: string, limit: number): Promise<SearchOutcome> 
 }
 
 export default function (pi: ExtensionAPI) {
+	const reviewer = new MemoryReviewer(() => memoryIndex.indexedKnowledgePaths());
+	const scheduleReview = (ctx: ExtensionContext) => {
+		if (settings.maintenance.review === "report" && ctx.mode === "tui") {
+			reviewer.schedule(() => settings.maintenance.review === "report" && ctx.isIdle());
+		}
+	};
+	const reviewStatus = () => settings.maintenance.review === "report" ? reviewer.status() : "weekly review: off";
 	scaffold();
 
 	// Build search index on load
@@ -787,7 +795,9 @@ export default function (pi: ExtensionAPI) {
 				withheld: MAX_WITHHELD_SHARE,
 			},
 		});
+		scheduleReview(ctx);
 	});
+	pi.on("agent_settled", (_event, ctx) => { scheduleReview(ctx); });
 
 	// ── Bank writes made outside these tools: keep the index in step ──
 	//
@@ -802,6 +812,7 @@ export default function (pi: ExtensionAPI) {
 	// Disk reconciliation before search/injection picks them up without parsing shell.
 	// A session that ends stops any index refresh it started; the next session starts its own.
 	pi.on("session_shutdown", async () => {
+		reviewer.cancel();
 		refresher.dispose();
 		refresher = newRefresher();
 	});
@@ -1230,7 +1241,7 @@ export default function (pi: ExtensionAPI) {
 			const release = await acquireWriteLock(filePath);
 			if (!release) return toolResult(`Refused: write lock busy for ${params.file}; check .write-locks for an abandoned lock.`, { file: params.file, refused: "lock-busy" }, true);
 			try {
-			if (internalPath(bankRel(params.file))) return toolResult("Refused: internal recovery/lock files are not memory write targets.", { file: params.file }, true);
+			if (internalPath(bankRel(params.file))) return toolResult("Refused: internal recovery/lock/review files are not memory write targets.", { file: params.file }, true);
 			// Compare against the actual text served, under the same lock as the write.
 			let why: string | null;
 			try { why = staleWrite(params.file, params.allowUnread); }
@@ -1294,7 +1305,7 @@ export default function (pi: ExtensionAPI) {
 			const release = await acquireWriteLock(filePath);
 			if (!release) return toolResult(`Refused: write lock busy for ${params.file}; check .write-locks for an abandoned lock.`, { file: params.file, refused: "lock-busy" }, true);
 			try {
-			if (internalPath(bankRel(params.file))) return toolResult("Refused: internal recovery/lock files are not memory write targets.", { file: params.file }, true);
+			if (internalPath(bankRel(params.file))) return toolResult("Refused: internal recovery/lock/review files are not memory write targets.", { file: params.file }, true);
 			let content: string | null;
 			try { content = readCurrentFile(filePath); }
 			catch (error) {
@@ -1480,7 +1491,7 @@ export default function (pi: ExtensionAPI) {
 				const report = doctorReport();
 				const semantic = await semanticDoctorLines();
 				const warnings = report.warnings + semantic.filter((l) => l.startsWith("  warn")).length;
-				ctx.ui.notify([report.header, ...report.lines, ...semantic].join("\n"), warnings > 0 ? "warning" : "info");
+				ctx.ui.notify([report.header, ...report.lines, `  note  ${reviewStatus()}`, ...semantic].join("\n"), warnings > 0 ? "warning" : "info");
 				return;
 			}
 
@@ -1672,6 +1683,10 @@ export default function (pi: ExtensionAPI) {
 						const next = changeSetting(settings, key, value); saveSettings(next); settings = next; topic.clear();
 						activeScope = detectScope(settings.scope, ctx.cwd ?? process.cwd());
 						injectedTypes.knowledge = false; injectedTypes.history = false;
+						if (key === "maintenance.review") {
+							if (settings.maintenance.review === "off") reviewer.cancel();
+							else scheduleReview(ctx);
+						}
 						ctx.ui.notify(`Set ${key} = ${value} (persisted to config.json)`, "info");
 					} catch (error) { ctx.ui.notify(String(error), "error"); }
 					return;
@@ -1741,6 +1756,7 @@ export default function (pi: ExtensionAPI) {
 			lines.push(`daily archives:    ${archiveCount} files`);
 			lines.push(`search index:      ${memoryIndex.documentCount} documents (MiniSearch BM25)`);
 			lines.push(`semantic search:   ${semanticSummary()}`);
+			lines.push(reviewStatus());
 			lines.push("", memoryHelp);
 
 			ctx.ui.notify(lines.join("\n"), "info");

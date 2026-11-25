@@ -28,7 +28,7 @@ describe("archive injection eligibility", () => {
 		} finally { fs.rmSync(bank, { recursive: true, force: true }); }
 	});
 	it("rejects fractional/negative windows and keeps unbounded eligibility as the default",  () => {
-		expect(parseSettings({ maintenance: { historyMaxDays: -1, carryForwardWarnDays: 0 } }).maintenance).toEqual({ historyMaxDays: 0, carryForwardWarnDays: 14 });
+		expect(parseSettings({ maintenance: { historyMaxDays: -1, carryForwardWarnDays: 0 } }).maintenance).toEqual({ historyMaxDays: 0, carryForwardWarnDays: 14, review: "off" });
 		expect(parseSettings({ maintenance: { historyMaxDays: 0.5 } }).maintenance.historyMaxDays).toBe(0);
 	});
 });

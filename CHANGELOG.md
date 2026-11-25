@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **context-viewer:** `/context changes` compares recorded system prompt sections and tool declarations across the last two requests and reports compaction separately.
 
+- **memory:** Opt-in weekly knowledge review runs when interactive Pi is idle and writes local evidence about injection cuts and explicit stale enablement claims. It makes no model calls and never edits notes.
+
 ### Fixed
 
 - **ask:** Structured options can omit `value` to return the label. Duplicate effective values are rejected before the panel opens.

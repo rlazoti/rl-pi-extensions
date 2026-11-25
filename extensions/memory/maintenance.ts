@@ -1,6 +1,6 @@
 /** Read-only hygiene and eligibility, never deletion or task-completion inference. */
-export const DEFAULT_MAINTENANCE = { historyMaxDays: 0, carryForwardWarnDays: 14 };
-export interface MaintenanceConfig { historyMaxDays: number; carryForwardWarnDays: number }
+export const DEFAULT_MAINTENANCE: MaintenanceConfig = { historyMaxDays: 0, carryForwardWarnDays: 14, review: "off" };
+export interface MaintenanceConfig { historyMaxDays: number; carryForwardWarnDays: number; review: "off" | "report" }
 const DAY = 86_400_000;
 function ordinal(date: Date): number { return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / DAY); }
 export function archiveDate(rel: string): string | null {

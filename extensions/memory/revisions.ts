@@ -10,7 +10,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 // turn a previously valid snapshot into corruption before pruning can run.
 const MAX_SNAPSHOT_BYTES = 1024 * 1024 * 1024; // maximum supported budget
 const ID = /^[a-z0-9]+-[0-9a-f-]{36}$/;
-export function internalPath(rel: string): boolean { return /^(?:\.revisions|\.write-locks)(?:\/|$)/i.test(rel); }
+export function internalPath(rel: string): boolean { return /^(?:\.revisions|\.write-locks|\.review)(?:\/|$)/i.test(rel); }
 export interface RevisionInfo { id: string; path: string; createdAt: string; sha256: string; bytes: number }
 interface Stored extends RevisionInfo { rel: string; full: string; content: string }
 type AtomicWrite = (full: string, content: string) => void;
@@ -28,7 +28,7 @@ export class RevisionStore {
 	}
 	private target(file: string) {
 		const target = this.safe(file);
-		if (!target.rel || internalPath(target.rel)) throw new Error("Internal recovery/lock files cannot be memory write targets");
+		if (!target.rel || internalPath(target.rel)) throw new Error("Internal bank files cannot be memory write targets");
 		return target;
 	}
 	private current(full: string): string | null {

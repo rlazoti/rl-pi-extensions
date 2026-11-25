@@ -338,6 +338,10 @@ export class MemoryIndex {
 		return [...this.versions.keys()];
 	}
 
+	indexedKnowledgePaths(): string[] {
+		return [...this.versions.keys()].filter((rel) => categorize(rel) === "knowledge");
+	}
+
 	/**
 	 * Describe one indexed file for a query, for a result the keyword search did not produce
 	 * (a file found by meaning). Score 0: it has no keyword score, and callers say so.

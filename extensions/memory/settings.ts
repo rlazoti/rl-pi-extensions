@@ -15,6 +15,7 @@ export const SETTING_SPECS: Spec[] = [
 	{ key: "retrieval.topicStickiness", valid: (v) => typeof v === "boolean", hint: "true | false" },
 	{ key: "maintenance.historyMaxDays", valid: (v) => number(0, 36500)(v) && Number.isInteger(v), hint: "integer days 0..36500 (0 = all ages)" },
 	{ key: "maintenance.carryForwardWarnDays", valid: (v) => number(1, 36500)(v) && Number.isInteger(v), hint: "integer days 1..36500" },
+	{ key: "maintenance.review", valid: (v) => v === "off" || v === "report", hint: "off | report (local weekly memory review)" },
 	{ key: "scope.mode", valid: (v) => v === "off" || v === "auto" || v === "explicit", hint: "off | auto | explicit" },
 	{ key: "scope.name", valid: (v) => typeof v === "string" && (v === "" || validScopeName(v)), hint: "one folder name (not shared, '.', '..', slash or control characters); empty clears override" },
 	{ key: "revisions.enabled", valid: (v) => typeof v === "boolean", hint: "true | false" },
