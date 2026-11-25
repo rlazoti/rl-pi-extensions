@@ -387,6 +387,20 @@ Three rules keep a gate from becoming a wall:
 
 **Why characters and not lines.** A 150-line cap was measured elsewhere on a bank where files sat at 149-150 lines and were 20 KB: lines did not bound the cost. The number of lines stays in the guidelines as a reading aid, not a limit.
 
+#### A knowledge write reports what the injection caps will do
+
+Knowledge notes are not gated — the two gates above watch `core/dailyContext.md` only. But the caps that decide what a prompt receives (100 lines and 6,000 characters per file; a cut taking more than half of one means the file is sent by name alone) apply to them, and a note grows one `memory_append` at a time, so the write is where the news belongs. After an accepted write to `knowledge/*.md` the result names the file with its characters and lines and says which of these will happen:
+
+| Report | When | What the result says |
+| --- | --- | --- |
+| **cut** | the caps drop part of it | the characters injection sends, and the unit that bit (lines, characters) |
+| **withheld** | more than half of it is past the cap | that injection sends its **name** instead of its content |
+| **tight** | it fits with under 500 characters of headroom, or is over the cap by less than that | how much room is left, or that it is sent whole only because a smaller cut is not worth its own small print |
+
+A note that arrives whole with room to spare adds nothing to the result. The report never refuses a write and never edits the note — it is the same `knowledgeFit` (`maintenance.ts`) that `/memory doctor` uses to audit the whole bank and that the weekly review samples, so the three cannot describe different rules.
+
+**Why it is on the write.** Measured 2026-11-24 on the live bank: a 12,104-character note lost its content 26 times in 17 days and no write in that period said anything. The note grew through the ungated path, and the only automated report samples eight notes a week, so it could sit un-sampled the whole time. Detection belongs at the event — a note was written — not on a timer.
+
 #### Optional local recovery history
 
 ```text

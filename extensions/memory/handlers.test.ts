@@ -440,6 +440,46 @@ describe("tool results", () => {
 		expect(result.details).toEqual({ file: "knowledge/webhook-naming.md", bytes: result.content[0].text.length });
 	});
 
+	// The caps are enforced by the injector and audited by `/memory doctor`, but a note grows
+	// through these two tools, which are ungated for knowledge. A 12,104-character note lost its
+	// content 26 times in 17 days (2026-11-24 audit) without a single write saying so.
+	it("tell a knowledge write what the injection caps will do to the note", async () => {
+		const withheld = await tools.get("memory_update").execute("tc-cap-1", {
+			file: "knowledge/huge-note.md",
+			content: `# Huge note\n\n${"a".repeat(12_000)}\n`,
+		});
+		expect(withheld.isError).toBe(false);
+		expect(withheld.content[0].text).toContain("name instead of its content");
+		expect(withheld.details.notice).toContain("knowledge/huge-note.md");
+
+		const fits = await tools.get("memory_update").execute("tc-cap-2", {
+			file: "knowledge/fit-note.md",
+			content: "# Fits\n\nSmall enough to arrive whole.\n",
+		});
+		expect(fits.content[0].text).not.toContain("-character cap");
+		expect(fits.details).not.toHaveProperty("notice");
+	});
+
+	it("report the cap on the append that crosses it, and never for core files", async () => {
+		await tools.get("memory_update").execute("tc-cap-3", {
+			file: "knowledge/grows.md",
+			content: `# Grows\n\n## Notes\n\n${"b".repeat(5_700)}\n`,
+		});
+		const appended = await tools.get("memory_append").execute("tc-cap-4", {
+			file: "knowledge/grows.md", section: "Notes", text: "c".repeat(1_000),
+		});
+		expect(appended.isError).toBe(false);
+		expect(appended.content[0].text).toContain("-character cap");
+		expect(appended.details.notice).toContain("knowledge/grows.md");
+
+		write("core/dailyContext.md", `## ${dayString(new Date())}\n\n### Completed\n- Wired up tests\n`);
+		const core = await tools.get("memory_append").execute("tc-cap-5", {
+			file: "core/dailyContext.md", section: "Completed", text: "- a core entry",
+		});
+		expect(core.isError, core.content[0].text).toBe(false);
+		expect(core.details).not.toHaveProperty("notice");
+	});
+
 	/** Create a directory outside the bank; return it as a path relative to the bank. */
 	function makeOutside(abs: string): { rel: string; abs: string } {
 		fs.mkdirSync(abs, { recursive: true });

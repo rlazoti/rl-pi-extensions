@@ -2,9 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MEMORY_ROOT, writeBankFile } from "./bank.js";
-import { capFile } from "./caps.js";
+import { knowledgeFit } from "./maintenance.js";
 import { resolveBankPath } from "./paths.js";
-import { withheldShare } from "./search.js";
 
 const DAY = 86_400_000;
 const WEEK = 7 * DAY;
@@ -89,11 +88,9 @@ function loadedPaths(): string[] {
 
 function findingsFor(rel: string, text: string, loaded: string[]): Finding[] {
 	const result: Finding[] = [];
-	const capped = capFile(text);
-	if (capped.cut) {
-		const { skipWhole } = withheldShare(text.length, capped.hiddenChars);
-		result.push({ path: rel, kind: skipWhole ? "injection-withheld" : "injection-cut",
-			evidence: `The current injection caps omit ${capped.hiddenChars} of ${text.length} characters${skipWhole ? "; only the name is sent" : ""}.` });
+	const fit = knowledgeFit(rel, text);
+	if (fit && fit.kind !== "tight") {
+		result.push({ path: rel, kind: fit.kind === "withheld" ? "injection-withheld" : "injection-cut", evidence: fit.message });
 	}
 
 	let fence: string | undefined;

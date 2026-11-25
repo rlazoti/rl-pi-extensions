@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **memory:** Opt-in weekly knowledge review runs when interactive Pi is idle and writes local evidence about injection cuts and explicit stale enablement claims. It makes no model calls and never edits notes.
 
+- **memory:** An accepted write to `knowledge/*.md` now reports what the injection caps will do to the note — cut, withheld, or how little headroom is left — at the moment it grows, instead of only in `/memory doctor` or the weekly sample.
+
 ### Fixed
 
 - **ask:** Structured options can omit `value` to return the label. Duplicate effective values are rejected before the panel opens.

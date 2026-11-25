@@ -47,7 +47,7 @@ import {
 	summarizeLog,
 } from "./usage-log.js";
 import { TopicContext, selectContext } from "./retrieval.js";
-import { archiveReason, auditCarryForward } from "./maintenance.js";
+import { archiveReason, auditCarryForward, knowledgeFit } from "./maintenance.js";
 import { MemoryReviewer } from "./review.js";
 import { describeScope, detectScope, scopeFolders, scopeLabel, scopeReason } from "./scope.js";
 import { RevisionStore, internalPath } from "./revisions.js";
@@ -56,7 +56,7 @@ import { NO_REJECTIONS, checkDailyWrite, type GateState } from "./writeGates.js"
 import { fuse, type Via } from "./fusion.js";
 import { Refresher, indexNameFor, indexStatus, probe, qmdBinary, semanticSearch } from "./semantic.js";
 
-import { MemoryIndex, MAX_WITHHELD_SHARE, admitsToContext, contentTerms, extractTitle, topEligibleScore, withheldShare, walkMarkdownFiles, scanMarkdownFiles, INDEX_MAX_DEPTH, type SearchResult } from "./search.js";
+import { MemoryIndex, MAX_WITHHELD_SHARE, admitsToContext, categorize, contentTerms, extractTitle, topEligibleScore, withheldShare, walkMarkdownFiles, scanMarkdownFiles, INDEX_MAX_DEPTH, type SearchResult } from "./search.js";
 /** Below this, truncating a file costs more in notice than it saves in text. */
 /** What `/memory doctor` holds a core file to, in the unit a prompt pays. */
 
@@ -1271,9 +1271,10 @@ export default function (pi: ExtensionAPI) {
 			// Keep the search index in sync
 			indexChanged(params.file);
 
+			const notice = [gate.warning, capNotice(params.file, params.content)].filter(Boolean).join("\n\n");
 			return toolResult(
-				`Updated ${params.file} (${params.content.length} bytes) ${AT} ${filePath}${gate.warning ? `\n\n${gate.warning}` : ""}`,
-				{ file: params.file, bytes: params.content.length, ...(gate.warning ? { gateWarning: gate.warning } : {}) },
+				`Updated ${params.file} (${params.content.length} bytes) ${AT} ${filePath}${notice ? `\n\n${notice}` : ""}`,
+				{ file: params.file, bytes: params.content.length, ...(notice ? { notice } : {}) },
 			);
 			} finally { release(); }
 		},
@@ -1344,9 +1345,10 @@ export default function (pi: ExtensionAPI) {
 			// Keep the search index in sync
 			indexChanged(params.file);
 
+			const notice = [gate.warning, capNotice(params.file, updated)].filter(Boolean).join("\n\n");
 			return toolResult(
-				`Appended to "${params.section}" in ${params.file} ${AT} ${filePath}${gate.warning ? `\n\n${gate.warning}` : ""}`,
-				{ file: params.file, section: params.section, ...(gate.warning ? { gateWarning: gate.warning } : {}) },
+				`Appended to "${params.section}" in ${params.file} ${AT} ${filePath}${notice ? `\n\n${notice}` : ""}`,
+				{ file: params.file, section: params.section, ...(notice ? { notice } : {}) },
 			);
 			} finally { release(); }
 		},
@@ -1814,6 +1816,15 @@ function bankRel(relPath: string): string {
 	const resolved = resolveBankPath(MEMORY_ROOT, relPath);
 	if (!resolved) throw new Error(ERR_OUTSIDE_BANK);
 	return resolved.rel;
+}
+
+/**
+ * The notice a knowledge write earns: what the injection caps will do to the text just written.
+ * Only ever appended to an accepted write, and never a refusal — the note is a report, not a gate.
+ */
+function capNotice(file: string, content: string): string | undefined {
+	const rel = bankRel(file);
+	return categorize(rel) === "knowledge" ? knowledgeFit(rel, content)?.message : undefined;
 }
 
 /** Remember precisely what was returned, not a later version of the pathname. */
