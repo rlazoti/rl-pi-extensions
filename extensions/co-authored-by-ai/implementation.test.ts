@@ -256,6 +256,24 @@ describe("injectGitTrailer", () => {
 		assert.equal(injectGitTrailer('git commit -m "msg"   ', TRAILER), `git commit -m "msg" --trailer "${TRAILER}"`);
 	});
 
+	it("puts the trailer before a trailing comment, where bash can still read it", () => {
+		// Appending at the end of the line put the flag inside the comment: the
+		// command ran, git recorded no attribution, and nothing reported it.
+		assert.equal(
+			injectGitTrailer('git commit -qm "subject" # note to self', TRAILER),
+			`git commit -qm "subject" --trailer "${TRAILER}" # note to self`,
+		);
+		assert.equal(
+			injectGitTrailer("git commit -F - <<'EOF' # message on stdin\nsubject\nEOF", TRAILER),
+			`git commit -F - <<'EOF' --trailer "${TRAILER}" # message on stdin\nsubject\nEOF`,
+		);
+		// A `#` inside the message is not a comment, so the trailer still goes last.
+		assert.equal(
+			injectGitTrailer('git commit -qm "fix #12 loudly"', TRAILER),
+			`git commit -qm "fix #12 loudly" --trailer "${TRAILER}"`,
+		);
+	});
+
 	it("modifies only the committing segment of a chained command", () => {
 		assert.equal(
 			injectGitTrailer('git add -A && git commit -m "msg"', TRAILER),
@@ -667,6 +685,20 @@ describe("real git runs the patched command", { skip: git ? false : "git is not 
 		// would complain: attribution would just be missing.
 		const { message } = commit('# rewrite with <<HERE style later\ngit commit -q -m "comment first"');
 		assert.ok(message.startsWith("comment first\n"), message);
+		assert.ok(message.includes(TRAILER), message);
+		assert.equal(trailerCount(message), 1);
+	});
+
+	it("attributes a commit whose line ends in a comment", () => {
+		const { message } = commit('git commit -q -m "noted" # remembered at the same time');
+		assert.ok(message.startsWith("noted\n"), message);
+		assert.ok(message.includes(TRAILER), message);
+		assert.equal(trailerCount(message), 1);
+	});
+
+	it("attributes a here-document commit that carries a comment", () => {
+		const { message } = commit("git commit -q -F - <<'MSG' # message on stdin\nsubject line\nMSG");
+		assert.ok(message.startsWith("subject line\n"), message);
 		assert.ok(message.includes(TRAILER), message);
 		assert.equal(trailerCount(message), 1);
 	});

@@ -57,7 +57,7 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
-import { containsUnquoted, splitShellCommand } from "../shell-command.js";
+import { appendOffset, containsUnquoted, splitShellCommand } from "../shell-command.js";
 
 const GIT_COMMIT_RE = /\bgit\s+commit\b/;
 
@@ -306,13 +306,21 @@ export { containsUnquoted, splitShellCommand };
  * happens once per command, and appending it to a later segment would put
  * `--trailer` on whatever cleanup ran after it (`rm: --trailer: No such file
  * or directory`).
+ *
+ * It goes at `appendOffset`, not at the end of the segment: a trailing comment
+ * runs to the end of its line, so `git commit -qm x # note` patched at the end
+ * would leave the flag inside the comment, where git never sees it and nothing
+ * reports the loss.
  */
 export function injectGitTrailer(cmd: string, trailer: string): string {
 	const parts = splitShellCommand(cmd);
 
 	for (let i = 0; i < parts.length; i += 2) {
 		if (containsUnquoted(parts[i], GIT_COMMIT_RE)) {
-			parts[i] = parts[i].trimEnd() + ` --trailer "${trailer}"`;
+			const at = appendOffset(parts[i]);
+			const head = parts[i].slice(0, at).trimEnd();
+			const tail = parts[i].slice(at);
+			parts[i] = tail ? `${head} --trailer "${trailer}" ${tail}` : `${head} --trailer "${trailer}"`;
 			return parts.join("");
 		}
 	}

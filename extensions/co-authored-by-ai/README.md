@@ -129,6 +129,11 @@ whatever model they actually used.
   `docker exec -i … sh <<EOF` (the shell is not the first word) and anything
   else that runs commands from stdin are read as data, so a commit there goes
   unattributed rather than risk patching a script.
+- **The trailer goes before a trailing comment.** `git commit -qm "x" # note`
+  gets the flag before the `#`, because everything after it is prose that git
+  never parses — a trailer inside a comment is a commit with no attribution and
+  no complaint. A `#` inside a word (`-m "fix #12"`, `https://x#a`) or inside
+  quotes is text, and a command that is only a comment is left alone.
 - **`gt` (Graphite) is not supported.** The extension this was ported from also
   patched `gt cc -m "…"` by rewriting the quoted message, because Graphite has
   no `--trailer`. That rewriting path is where the interesting bugs lived (a
@@ -171,7 +176,17 @@ the tracking flipped, and a `git commit` inside a later Python string got
 `fixtures/python-heredoc-2026-11-25.sh`). The exception is a body that a shell
 runs as commands (`bash <<EOF`, `sh -s <<'EOF'`, `cat <<EOF | bash`): those
 lines are scanned like any other. `$((1<<2))` and `<<<` here-strings are not
-here-documents.
+here-documents; the arithmetic test counts parentheses outside quoted text and
+opaque bodies, because one quoted `((` — `git commit -m "((wip" <<'EOF'` — would
+otherwise cancel a real here-document and turn its body back into commands.
+
+**Comments end the line.** An unquoted `#` where a word may begin (start of the
+input, or after whitespace, `;`, `&`, `|` or `(`) makes the rest of the line
+opaque, exactly as a quoted run does. Two consequences, both silent: a tag named
+in prose (`# rename it to <<HERE later`) does not open a here-document whose
+unterminated body would swallow every command after it, and `appendOffset` puts
+the trailer before a trailing comment rather than after it. `#` inside a word is
+part of the word, so `https://x#a#b` and `FOO=#bar` are still one argument.
 
 ### Why only its own trailer stops it
 

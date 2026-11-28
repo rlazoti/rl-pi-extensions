@@ -36,6 +36,10 @@
  * segment here that bash keeps together. That is harmless for a yes/no
  * question and not harmless for deciding which token of a command is which,
  * so anything extracting operands brings its own tokenizer (scan-guard does).
+ *
+ * A third export, `appendOffset`, answers where text appended to a segment is
+ * still read as code: before a trailing comment, because a comment runs to the
+ * end of the line and anything after `#` is not an argument.
  */
 
 /** Shells whose here-document body is commands, not data. */
@@ -322,6 +326,21 @@ export function splitShellCommand(cmd: string): string[] {
 	}
 	parts.push(cmd.slice(segStart));
 	return parts;
+}
+
+/**
+ * Where text appended to `segment` is still something bash reads as code. A
+ * trailing comment swallows everything to the end of its line, so an argument
+ * added after it would be prose: `git commit -qm x # note` has to become
+ * `git commit -qm x --trailer "…" # note`, not `… # note --trailer "…"`.
+ * Returns `segment.length` when nothing trails the code.
+ */
+export function appendOffset(segment: string): number {
+	const { quotedRanges } = scanShellCommand(segment);
+	for (const [start, end] of quotedRanges) {
+		if (segment[start] === "#" && segment.slice(end).trim() === "") return start;
+	}
+	return segment.length;
 }
 
 /**
