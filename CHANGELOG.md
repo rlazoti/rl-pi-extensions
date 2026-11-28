@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ask:** Structured options can omit `value` to return the label. Duplicate effective values are rejected before the panel opens.
 - **settle-guard:** Retry a response consisting only of a complete, bare Hermes tool-call envelope using the existing cut-off retry budget. The printed payload is never executed by the guard.
 - **snippets:** Match Pi 1.6's readonly text-rendering return type without changing rendering behavior.
+- **shell-command:** An unquoted `#` where a word can begin is now a comment to the end of its line, so a tag named in prose (`# rename it to <<HERE`) no longer opens a here-document whose body hides every command after it. `x#a`, `FOO=#bar` and a quoted `#` stay text.
+- **shell-command:** Parentheses are counted outside quoted text, so `git commit -m "((wip" <<'EOF'` keeps its here-document instead of being read as an unfinished arithmetic shift whose body is commands.
 - **co-authored-by-ai:** Here-document bodies are data, not commands. `splitShellCommand` and `containsUnquoted` now share one scanner that skips the body of `cmd <<TAG` (`<<-`, quoted and escaped tags, several per line, unterminated to end of input), so a script fed on stdin no longer gets `--trailer` pasted into it. A body a shell runs (`bash <<EOF`, `cat <<EOF | bash`) is still scanned as commands; `$((1<<2))` and `<<<` are not here-documents.
 
 ## [1.13.0] - 2026-11-11

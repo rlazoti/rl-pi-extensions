@@ -24,6 +24,12 @@
  * (`bash <<EOF`, `sh -s <<'EOF'`, `cat <<EOF | bash`): there the lines ARE
  * commands, so the body is scanned like the rest of the command.
  *
+ * Comments: an unquoted `#` where a word may start (start of input, or after
+ * whitespace, `;`, `&`, `|` or `(`) runs to the end of its line and is opaque,
+ * like a quoted range. A tag name mentioned in prose (`# rename it to <<HERE`)
+ * therefore does not open a here-document, and a command after a comment line
+ * is still a command. A `#` inside a word (`curl file://x#a`) is not a comment.
+ *
  * What they still do not do, and no fix here should pretend otherwise:
  * `$( … )`, backticks, subshells and `xargs` are opaque text, and a backslash
  * outside quotes is not treated as an escape. A `;` inside `$( … )` splits a
@@ -65,7 +71,8 @@ export interface ShellScan {
  * whitespace around it (matching the original `\s*(op)\s*` regex). An opaque
  * here-document body, with its terminator line, is folded into the newline
  * separator that precedes it, so it lands between two segments and is never
- * read as one.
+ * read as one. The newline itself stays the separator: a comment or a body
+ * never swallows the line break that ends it.
  */
 export function scanShellCommand(cmd: string): ShellScan {
 	const separators: Array<[number, number]> = [];
@@ -115,6 +122,40 @@ export function scanShellCommand(cmd: string): ShellScan {
 		return { end: pos - 1, opaque: true };
 	};
 
+	/**
+	 * Whether an unquoted `#` at `i` starts a comment. Bash treats `#` as a
+	 * comment delimiter only where a word can begin — at the start of the input
+	 * or after whitespace or a control operator — so `x#a` and `file://x#a` stay
+	 * one word.
+	 */
+	const isCommentStart = (i: number): boolean =>
+		i === 0 || /[\s;&|(<]/.test(cmd[i - 1] ?? "");
+
+	/**
+	 * Count non-overlapping occurrences of `needle` in `cmd[start..end)` outside
+	 * every non-code region found so far. Scanning is single-pass, so a quote
+	 * that is still open at `end` cannot exist here: every quoted run in the
+	 * prefix is already recorded. This is why a quoted `((` — `env A='(('` —
+	 * cannot cancel a real here-document later on the same line.
+	 */
+	const countOutsideNonCode = (start: number, end: number, needle: string): number => {
+		let count = 0;
+		let k = start;
+		while (k < end) {
+			const covered = quotedRanges.find(([qs, qe]) => k >= qs && k < qe);
+			if (covered) {
+				k = covered[1];
+				continue;
+			}
+			if (cmd.startsWith(needle, k)) {
+				count++;
+				k += needle.length;
+			}
+			else k++;
+		}
+		return count;
+	};
+
 	/** Widen a separator forward over whitespace, consuming any here-document body it crosses. */
 	const extendForward = (from: number): number => {
 		let j = from;
@@ -139,7 +180,9 @@ export function scanShellCommand(cmd: string): ShellScan {
 		if (i > 0 && cmd[i - 1] === "<") return -1;
 		const prefix = cmd.slice(segStart, i);
 		// `$((1<<2))` and `((x<<=1))` are arithmetic shifts, not here-documents.
-		if ((prefix.match(/\(\(/g)?.length ?? 0) > (prefix.match(/\)\)/g)?.length ?? 0)) return -1;
+		// Counted outside quoted text and opaque bodies, so `env A='((' tee f <<EOF`
+		// is still a here-document: the `((` inside quotes is data.
+		if (countOutsideNonCode(segStart, i, "((") > countOutsideNonCode(segStart, i, "))")) return -1;
 
 		let j = i + 2;
 		const stripTabs = cmd[j] === "-";
@@ -195,6 +238,17 @@ export function scanShellCommand(cmd: string): ShellScan {
 			quote = ch;
 			quoteStart = i;
 			i++;
+			continue;
+		}
+
+		if (ch === "#" && isCommentStart(i)) {
+			// Opaque to end of line, recorded as a non-code region so nothing in a
+			// comment counts as unquoted. The newline stays the separator, so a
+			// pending here-document on this line is still consumed there.
+			const nl = cmd.indexOf("\n", i);
+			const end = nl < 0 ? cmd.length : nl;
+			quotedRanges.push([i, end]);
+			i = end;
 			continue;
 		}
 

@@ -578,6 +578,49 @@ describe("here-documents", () => {
 		}
 	});
 
+	it("does not start a here-document at a tag mentioned in a comment", () => {
+		// The shape a comment must not create: prose holding `<<WORD` would open a
+		// document whose body runs to the end of input, so the commit on the next
+		// line stops being a command and silently loses its attribution.
+		const cmd = '# rename it to <<HERE later\ngit commit -qm "x"';
+		assert.equal(containsUnquoted(cmd, RE), true);
+		assert.equal(patched(cmd), `${cmd} --trailer "${TRAILER}"`);
+		assert.equal(splitShellCommand(cmd).join(""), cmd);
+	});
+
+	it("keeps a comment on its own line, so operators inside it are not separators", () => {
+		assert.deepEqual(splitShellCommand('echo a # b && c\ngit commit -qm "x"'), [
+			"echo a # b && c",
+			"\n",
+			'git commit -qm "x"',
+		]);
+		assert.equal(containsUnquoted("# just mention a git commit here\nls", RE), false);
+	});
+
+	it("reads # as a comment only where a word can begin", () => {
+		// A `#` inside a word is part of the word; a `#` inside quotes is text.
+		assert.equal(patched('curl -s https://x.example/a#frag && git commit -qm linked'), `curl -s https://x.example/a#frag && git commit -qm linked --trailer "${TRAILER}"`);
+		assert.equal(patched('git commit -qm "fix #12 and <<KEEP later"'), `git commit -qm "fix #12 and <<KEEP later" --trailer "${TRAILER}"`);
+		assert.equal(patched('FOO=#bar git commit -qm "hash in a value"'), `FOO=#bar git commit -qm "hash in a value" --trailer "${TRAILER}"`);
+	});
+
+	it("does not let a quoted (( cancel a real here-document", () => {
+		// `((` inside quotes is data, not an open arithmetic context, so the body
+		// below is still the body of the here-document and not a command.
+		const cmd = 'git commit -q -m "((wip" <<\'MSG\'\ngit commit -qm inner\nMSG';
+		assert.equal(
+			patched(cmd),
+				`git commit -q -m "((wip" <<'MSG' --trailer "${TRAILER}"\ngit commit -qm inner\nMSG`,
+			);
+		assert.equal(containsUnquoted("env A='((' tee note.txt <<'EOF'\nthen git commit -qm done\nEOF", RE), false);
+	});
+
+	it("counts a shift next to a process substitution as arithmetic still", () => {
+		const cmd = "echo $((1<<2)) <(echo x) <<'EOF'\nthen git commit -qm done\nEOF";
+		assert.equal(containsUnquoted(cmd, RE), false);
+		assert.equal(patched(cmd), cmd);
+	});
+
 	it("still reconstructs every command exactly", () => {
 		for (const cmd of [
 			"cat <<EOF\na\nEOF",
@@ -586,6 +629,7 @@ describe("here-documents", () => {
 			"cat <<EOF",
 			"cat <<-'X' | wc -l\n\t1\n\tX\n  ls  ;  pwd",
 			"bash <<EOF\nls; pwd\nEOF\n",
+			"# c <<A\nls\n",
 		]) {
 			assert.equal(splitShellCommand(cmd).join(""), cmd, JSON.stringify(cmd));
 		}
@@ -615,6 +659,27 @@ describe("real git runs the patched command", { skip: git ? false : "git is not 
 		assert.ok(message.startsWith("subject: it's done; run git commit -m later\n"), message);
 		assert.ok(message.includes(TRAILER), message);
 		assert.equal(trailerCount(message), 1);
+	});
+
+	it("attributes a commit that follows a comment naming a here-document tag", () => {
+		// A scanner that read `<<HERE` in the comment as an opening would treat the
+		// rest as a body, the commit would stop being a command, and nothing here
+		// would complain: attribution would just be missing.
+		const { message } = commit('# rewrite with <<HERE style later\ngit commit -q -m "comment first"');
+		assert.ok(message.startsWith("comment first\n"), message);
+		assert.ok(message.includes(TRAILER), message);
+		assert.equal(trailerCount(message), 1);
+	});
+
+	it("attributes a quoted (( commit whose here-document body mentions another commit", () => {
+		const { dir, message } = commit('git commit -q -m "((wip" <<\'MSG\'\ngit commit -qm inner\nMSG');
+		assert.ok(message.startsWith("((wip\n"), message);
+		assert.ok(message.includes(TRAILER), message);
+		assert.equal(trailerCount(message), 1);
+		// The body was stdin, not a script: nothing in it ran, so the repository
+		// has exactly the one commit.
+		const count = execFileSync("git", ["rev-list", "--count", "HEAD"], { cwd: dir, env: gitEnv(), encoding: "utf8" }).trim();
+		assert.equal(count, "1");
 	});
 
 	it("attributes a commit that bash runs from a here-document", () => {
