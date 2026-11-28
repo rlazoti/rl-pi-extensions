@@ -214,26 +214,32 @@ AI trailer, and re-running the injection never stacks a second copy.
 
 ## Testing
 
-Two colocated files, 92 tests.
+Three colocated files, 107 tests. The rules the shared scanner applies — what a
+here-document tag is, where a body ends, when `#` is a comment — are pinned
+separately in `tests/shell-command.test.ts` (27), at the boundary
+`scan-guard` calls too.
 
-`implementation.test.ts` (70) is the machinery: the trailer contract, the
+`implementation.test.ts` (80) is the machinery: the trailer contract, the
 quote-aware splitter and matcher (including the four append-to-the-wrong-place
 regressions), here-document bodies (the Nov 25 2026 Python script fixture,
 every tag quoting, `<<-`, two per line, unterminated, shell-fed bodies, shifts
 and here-strings), `hasOurTrailer` — including the lookalike that started the
 incident, a human trailer, and a sentence that merely quotes the trailer —
-`hasOnlyEmptyMessageLiteral`, `messageIsOnlyTrailer`, and **eleven tests that run
+`hasOnlyEmptyMessageLiteral`, `messageIsOnlyTrailer`, and **fifteen tests that run
 real git** in a temp repo — the patched command string is handed to `bash`, then
 the recorded commit message is read back with `git log --format=%B`. The
 extension produces a command, so that is what gets tested, not the string it
-built. Those eleven verify the trailer appears exactly once, that a message full of
+built. Those fifteen verify the trailer appears exactly once, that a message full of
 `; && || |` survives intact, that three amends still leave one trailer, that a
 newline-separated cleanup after the commit still runs, that a human trailer is
 appended to, that the recorded real-world command — here-document message file,
 `git commit -F`, the agent's own `--trailer "Co-authored-by: AI"` already on it
 — now comes out with both attributions and its subject intact, that a
 here-document message mentioning `git commit` survives and its commit is
-attributed, that a commit `bash` runs from a here-document is attributed, that a message
+attributed, that a commit `bash` runs from a here-document is attributed, that a
+line ending in a comment takes the trailer *before* the `#` and still commits
+with the note intact (the shape that used to run unattributed and silent), that
+a here-document commit carrying a trailing comment does the same, that a message
 carrying this extension's own trailer is not given a second copy, and that the
 four empty-message shapes in the table above really do commit once `--trailer`
 is present — the hazard is pinned against git itself, not against this file's
