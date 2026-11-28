@@ -102,7 +102,8 @@ Three points that are easy to get wrong and are pinned in tests:
 ## Non-goals
 
 - **Not a security boundary.** `bash -c "find /"`, a script file, `xargs`, backticks,
-  and `python -c 'os.walk("/")'` all walk untouched, and each is a test that records
+  a here-document handed to a shell (`bash <<EOF`, `cat <<EOF | sh`), and
+  `python -c 'os.walk("/")'` all walk untouched, and each is a test that records
   the limit rather than a comment claiming one. This targets a habit visible in
   13,000 commands, not an adversary.
 - **Not `du`, `grep -r`, `rg --files`, or pi's own tools.** One recorded `du -sh /`
@@ -127,6 +128,33 @@ is not a reason to block a command. The tests run 22 malformed shapes (untermina
 `$( `, 40 KB of emoji, `find` with no operand, an empty string) twice each: once
 with a narrow root, where anything but `allow` fails, and once with a broad one,
 where an exception fails.
+
+## The parser
+
+The constructs that hide text from a shell — quoted runs, `#` comments,
+here-document bodies — are read by `extensions/shell-command.ts`, the same module
+`co-authored-by-ai` uses, through `parseHeredocOpener`, `consumeHeredocBodies`,
+`isCommentStart` and `skipQuoted`. This file used to carry its own walk, and each
+half had a gap the other had closed: this one read `echo $((1<<2)); find ~` and
+`grep x <<< "$HOME"` as an open here-document, which meant failing open on any
+command containing them, and glued the command after a terminator onto the opener
+line (`cat <<A && echo hi` became one segment, so `echo`'s scan was invisible);
+that one treats `<<` in arithmetic as a shift and queues bodies to the newline
+that ends the opening line, but has no reason to nest `$( … )` or read backticks,
+which only root extraction needs and so still live here, on top of the core.
+There is now one answer to "is this byte code", and those rules are tested
+directly in `tests/shell-command.test.ts`.
+
+One policy question stays separate, and is asked out loud: `consumeHeredocBodies`
+is called here with `shellFedAsData: true`, so a body handed to a shell is data,
+while the injector reads the same body as commands. Measured on the corpus, the
+difference is worth nothing today — **0 of 12,763 recorded commands hide a scan in
+a shell-fed body** — so the tightening is a word flip in this file plus a
+corpus run, not a parser change. Reconciling the two walkers also changed nothing
+observable: `verdictForCommand` returns the same action for all 12,763 records,
+although 2,394 of them now segment differently (the boundaries above), 3 are now
+"cannot trust" where they used to parse and 10 are read where they used to be
+refused — all of them `allow` either way, since being unsure means allowing.
 
 ## The numbers
 

@@ -261,6 +261,15 @@ describe("documented escapes", () => {
 		assert.equal(verdict(cmd).action, "allow");
 	});
 
+	it("a body fed to a shell is still data here: the guard reads lines, not processes", () => {
+		// `co-authored-by-ai` reads the same body as commands, because a trailer has
+		// to go where bash would run it. Here the difference is measured: 0 of the
+		// 12,763 recorded commands hide a scan in a shell-fed body, so the shared
+		// scanner's `feedsShell` answer is not asked. See the README's escapes.
+		assert.equal(verdict(`bash <<'EOF'\nfind / -name x\nEOF`).action, "allow");
+		assert.equal(verdict(`cat <<'EOF' | sh\nfind ~ -name x\nEOF`).action, "allow");
+	});
+
 	it("a comment is not a command", () => {
 		assert.equal(verdict(`# find ~ -name everything is a bad idea\necho ok`).action, "allow");
 	});
@@ -309,6 +318,43 @@ describe("segmentation", () => {
 		const { ok, segments } = commandSegments(`a; b && c || d | e & f\ng`);
 		assert.ok(ok);
 		assert.deepEqual(segments, ["a", "b", "c", "d", "e", "f", "g"]);
+	});
+
+	it("reads an opening line that keeps going, and starts the body on the next line", () => {
+		// bash parses the whole line before it reads any body: `echo hi` is a command,
+		// `A` is the body's terminator, and nothing in between is a second body.
+		const { ok, segments } = commandSegments(`cat <<A && echo hi\nA\necho done`);
+		assert.ok(ok);
+		assert.deepEqual(segments, ["cat <<A", "echo hi", "echo done"]);
+	});
+
+	it("takes two bodies opened on one line in order", () => {
+		const { ok, segments } = commandSegments(`cat <<A <<B\nfind / -name one\nA\nfind / -name two\nB\nfind ~ -name real`);
+		assert.ok(ok);
+		assert.deepEqual(segments, ["cat <<A <<B", "find ~ -name real"]);
+		const v = verdict(`cat <<A <<B\nfind / -name one\nA\nfind / -name two\nB\nfind ~ -name real`);
+		assert.equal(v.action, "block");
+	});
+
+	it("does not mistake an arithmetic shift for a here-document", () => {
+		// The old inline parse read `<<2))` as a tag, called the rest of the command
+		// an unterminated body, and failed open: the scan below ran unwarned.
+		const { ok } = commandSegments(`echo $((1<<2)); find ~ -name x`);
+		assert.ok(ok);
+		assert.equal(verdict(`echo $((1<<2)); find ~ -name x`).action, "block");
+	});
+
+	it("reads past a here-string, which is an operand and not a body", () => {
+		const { ok, segments } = commandSegments(`grep -c x <<< "$HOME"; find ~ -name y`);
+		assert.ok(ok);
+		assert.ok(segments.some((s) => s.startsWith("find")), `segments were ${JSON.stringify(segments)}`);
+		assert.equal(verdict(`grep -c x <<< "$HOME"; find ~ -name y`).action, "block");
+	});
+
+	it("trusts nothing after a body that never ends, and allows", () => {
+		const { ok } = commandSegments(`cat <<GONE\nfind ~ -name x\nno terminator`);
+		assert.equal(ok, false);
+		assert.equal(verdict(`cat <<GONE\nfind ~ -name x\nno terminator`).action, "allow");
 	});
 
 	it("words() strips both quote styles, keeps one word, and remembers the quote", () => {

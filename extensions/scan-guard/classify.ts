@@ -30,10 +30,20 @@
  * ## What walks through untouched (documented escapes, tested as limits)
  *
  * `bash -c "find /"`, a script file, `xargs find`, `python -c 'os.walk(…)'`,
- * backticks, and any root that is a glob (`~/*`) or a variable (`"$DIR"`). The
- * detector reads a command line, not a process tree; it aims at a habit visible
- * in 13k recorded commands, not at an adversary.
+ * backticks, a here-document handed to a shell (`bash <<EOF`, `cat <<EOF | sh` —
+ * the body is read as data here, whatever the shell does with it), and any root
+ * that is a glob (`~/*`) or a variable (`"$DIR"`). The detector reads a command
+ * line, not a process tree; it aims at a habit visible in 13k recorded commands,
+ * not at an adversary.
  */
+
+import {
+	consumeHeredocBodies,
+	isCommentStart,
+	parseHeredocOpener,
+	skipQuoted,
+	type HeredocOpener,
+} from "../shell-command.js";
 
 /** Deep enough to be the recorded shape of a hunt, shallow enough to be seconds. */
 export const MAX_CHEAP_DEPTH = 4;
@@ -81,25 +91,41 @@ export type Verdict =
 /**
  * Split a command line into the things bash would run as commands.
  *
- * Beyond quote-awareness this understands three things `splitShellCommand`
- * deliberately does not, because root extraction cannot afford to be wrong about
- * them:
+ * The constructs that hide text from the parser — quoted runs, `#` comments,
+ * here-document bodies — are recognised by the shared scanner in
+ * `../shell-command.ts`, the one `co-authored-by-ai` uses, so the two cannot
+ * disagree about what a body or a comment is. On top of that core this walk adds
+ * what root extraction needs and trailer injection does not:
  *
  *  - **`$( … )` and `( … )` nest.** `for d in $(find ~ -maxdepth 4 …)` is where
  *    the worst recorded call hid; `(` and `$(` open a new command, `)` closes it.
- *  - **`#` starts a comment** to end of line. Without this, a python here-document
- *    mentioning the word `find` is a `find` command with garbage operands.
- *  - **A here-document body is data.** `python3 - <<'PY' … find … PY` runs python;
- *    the body never reaches the parser.
+ *  - **Backticks** are opaque to their closing backtick.
+ *  - **`&` separates** background jobs, and a here-document body is data whether
+ *    or not a shell would run it: the guard only needs to know its lines are not
+ *    commands of the outer line.
  *
- * Returns `ok: false` when the text cannot be trusted (unbalanced anything), and
- * callers must then allow.
+ * Returns `ok: false` when the text cannot be trusted (unbalanced anything, a
+ * body with no terminator), and callers must then allow.
  */
 export function commandSegments(cmd: string): { ok: boolean; segments: string[] } {
 	const segments: string[] = [];
 	let cur = "";
 	let i = 0;
 	let depth = 0; // nesting depth of ( … ) and $( … )
+	/**
+	 * Where the current line's command text began: the last real separator, not the
+	 * last `(`. The shared here-document parse reads the words before `<<` to decide
+	 * whose stdin a body is, and counts `((` to tell a body from an arithmetic shift;
+	 * both questions have the same answer here as in `scanShellCommand`, which splits
+	 * only on separators. Using the paren boundary instead would make the two readers
+	 * disagree about the same text — `( echo $((1<<2)); cat <<EOF` — which is the
+	 * drift this file used to carry as its own parser.
+	 */
+	let chunkStart = 0;
+	/** `<<` operators opened on the current line; bash reads their bodies after it ends. */
+	let openers: HeredocOpener[] = [];
+	/** Regions already known not to be code, for the arithmetic-shift test. */
+	const nonCode: Array<[number, number]> = [];
 
 	const flush = () => {
 		if (cur.trim()) segments.push(cur.trim());
@@ -111,25 +137,11 @@ export function commandSegments(cmd: string): { ok: boolean; segments: string[] 
 
 		// Quoted region: kept verbatim inside the current token, never scanned.
 		if (ch === '"' || ch === "'") {
-			const quote = ch;
-			cur += ch;
-			i++;
-			for (; i < cmd.length; i++) {
-				if (quote === '"' && cmd[i] === "\\" && i + 1 < cmd.length) {
-					cur += cmd[i] + cmd[i + 1];
-					i++;
-					continue;
-				}
-				cur += cmd[i];
-				if (cmd[i] === quote) {
-					i++;
-					break;
-				}
-			}
-			// Loop ended on the closing quote only if we consumed one.
-			if (cur.endsWith(quote) || i >= cmd.length) {
-				if (i >= cmd.length && !cur.endsWith(quote)) return { ok: false, segments: [] };
-			}
+			const { end, closed } = skipQuoted(cmd, i);
+			cur += cmd.slice(i, end);
+			nonCode.push([i, end]);
+			if (!closed) return { ok: false, segments: [] };
+			i = end;
 			continue;
 		}
 
@@ -145,51 +157,33 @@ export function commandSegments(cmd: string): { ok: boolean; segments: string[] 
 			const end = cmd.indexOf("`", i + 1);
 			if (end < 0) return { ok: false, segments: [] };
 			cur += cmd.slice(i, end + 1);
+			nonCode.push([i, end + 1]);
 			i = end + 1;
 			continue;
 		}
 
 		// Comment: to end of line, when it starts a word.
-		if (ch === "#" && /(^|[\s;&|(<])$/.test(cmd.slice(0, i).slice(-2))) {
+		if (ch === "#" && isCommentStart(cmd, i)) {
 			const nl = cmd.indexOf("\n", i);
-			i = nl < 0 ? cmd.length : nl; // the newline itself splits below
+			const end = nl < 0 ? cmd.length : nl;
+			nonCode.push([i, end]);
+			i = end; // the newline itself splits below
 			continue;
 		}
 
-		// Here-document: skip its body, which is data, not commands.
+		// Here-document: the body is data, and bash reads it after the line ends.
 		if (ch === "<" && cmd[i + 1] === "<") {
-			let j = i + 2;
-			if (cmd[j] === "-") j++;
-			while (j < cmd.length && /\s/.test(cmd[j])) j++;
-			let delim = "";
-			if (cmd[j] === '"' || cmd[j] === "'") {
-				const q = cmd[j];
-				const end = cmd.indexOf(q, j + 1);
-				if (end < 0) return { ok: false, segments: [] };
-				delim = cmd.slice(j + 1, end);
-				j = end + 1;
-			} else {
-				while (j < cmd.length && /[^\s;|&)<]/.test(cmd[j])) delim += cmd[j++];
-			}
-			if (!delim) return { ok: false, segments: [] };
-			cur += cmd.slice(i, j);
-			const lineEnd = cmd.indexOf("\n", j);
-			if (lineEnd < 0) {
-				i = cmd.length; // `<<EOF` with nothing after it: nothing to skip
+			const opener = parseHeredocOpener(cmd, i, { lineStart: chunkStart, nonCode });
+			if (opener) {
+				cur += cmd.slice(i, opener.afterTag);
+				openers.push(opener);
+				i = opener.afterTag;
 				continue;
 			}
-			i = lineEnd + 1;
-			// Skip lines until the terminator. `<<-` lets it carry leading tabs.
-			for (;;) {
-				const next = cmd.indexOf("\n", i);
-				const line = next < 0 ? cmd.slice(i) : cmd.slice(i, next);
-				if (line.trim() === delim) {
-					i = next < 0 ? cmd.length : next + 1;
-					break;
-				}
-				if (next < 0) return { ok: false, segments: [] }; // unterminated here-doc
-				i = next + 1;
-			}
+			// A here-string `<<<` or an arithmetic shift is ordinary text here.
+			const literal = cmd[i + 2] === "<" ? 3 : 2;
+			cur += cmd.slice(i, i + literal);
+			i += literal;
 			continue;
 		}
 
@@ -198,31 +192,49 @@ export function commandSegments(cmd: string): { ok: boolean; segments: string[] 
 			flush();
 			depth++;
 			i += 2;
+			chunkStart = i;
 			continue;
 		}
 		if (ch === "(") {
 			flush();
 			depth++;
 			i++;
+			chunkStart = i;
 			continue;
 		}
 		if (ch === ")" && depth > 0) {
 			flush();
 			depth--;
 			i++;
+			chunkStart = i;
+			continue;
+		}
+
+		// A pending here-document's body starts at this newline, whatever else the
+		// opening line carried: `cat <<A && echo hi` feeds its body on the next line.
+		if (ch === "\n" && openers.length > 0) {
+			const bodies = consumeHeredocBodies(cmd, i, openers, { shellFedAsData: true });
+			openers = [];
+			nonCode.push(...bodies.bodies);
+			flush();
+			i = bodies.end;
+			chunkStart = i;
+			if (!bodies.terminated) return { ok: false, segments: [] };
 			continue;
 		}
 
 		// Command separators.
 		const two = cmd.slice(i, i + 2);
-		if (two === "&&" || two === "||" || two === "||") {
+		if (two === "&&" || two === "||") {
 			flush();
 			i += 2;
+			chunkStart = i;
 			continue;
 		}
 		if (ch === ";" || ch === "\n" || ch === "|" || ch === "&") {
 			flush();
 			i++;
+			chunkStart = i;
 			continue;
 		}
 
