@@ -250,6 +250,19 @@ message is fine, when nothing was committed, when the call was not ours, and whe
 git cannot answer, and that the bookkeeping stays bounded when tool calls are
 abandoned.
 
+`corpus.test.ts` (5) runs the shared scanner over the commands this machine's Pi
+sessions really ran — 12,763 unique ones at the time of writing, exported by
+`scripts/export-bash-corpus.mjs` and not committed, because they are whatever
+those sessions typed — and skips with instructions when the fixture is absent.
+It asserts invariants rather than a saved list of verdicts, because a saved list
+would only prove it had never been re-run: it never throws; `split(cmd).join("")`
+is `cmd`; a command whose text changed contained an unquoted `git commit`, the
+`--trailer` is itself readable as code in the result, and no quoted run, comment
+or here-document body differs between input and output; and `bash -n` still
+accepts every here-document command it patched (198 of them) that it accepted
+before. The counts are printed each run, and minimums guard them so a shrinking
+fixture cannot turn the assertions into a vacuous pass.
+
 ## License
 
 [MIT](../../LICENSE)
