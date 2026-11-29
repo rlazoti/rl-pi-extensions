@@ -99,14 +99,27 @@ const DESCRIPTOR_SUFFIX = '.json';
 const INBOX_SUFFIX = '.jsonl';
 
 /**
- * True when `name` is safe to join onto a storage directory. `readdir` names do
- * not contain separators in practice, and this stays a rule anyway: the sweep is
- * the only code that deletes files here, so the check belongs with it rather
- * than with the caller that happens to build the path today.
+ * True when `name` cannot be part of a path at all: a separator, or a dot
+ * segment. This is the half of the name rule the filesystem layer needs before
+ * it joins anything, and it is deliberately separate from "is this a managed
+ * session file" — dot files are this extension's own bookkeeping and are skipped
+ * quietly, while an escaping name is reported. `readdir` names do not contain
+ * separators in practice; the check stays anyway, because the sweep is the only
+ * code that deletes files here and the check belongs with it rather than with
+ * whichever caller happens to build the path today.
+ */
+export function isPathSafeName(name: string): boolean {
+  if (name === '' || name === '.' || name === '..') return false;
+  return !name.includes('/') && !name.includes('\\');
+}
+
+/**
+ * True when `name` is safe to join onto a storage directory. A name containing a
+ * separator or a dot segment is refused, because the caller builds a path by
+ * joining this name onto the storage directory.
  */
 export function isSweepableName(name: string): boolean {
-  if (name === '' || name === '.' || name === '..') return false;
-  if (name.includes('/') || name.includes('\\')) return false;
+  if (!isPathSafeName(name)) return false;
   // Dot files are ours (`.last-sweep`) or a writer's in-flight temp file
   // (`.<id>.<pid>.<uuid>.tmp`), and neither is residue to collect.
   if (name.startsWith('.')) return false;

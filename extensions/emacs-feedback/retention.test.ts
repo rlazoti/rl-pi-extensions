@@ -25,6 +25,7 @@ import {
   decideSweep,
   decideSweepEntry,
   entryKey,
+  isPathSafeName,
   isSweepableName,
   summarizeSweep,
   type SweepEntry,
@@ -177,21 +178,36 @@ test('joins descriptor and inbox by session key, not by prefix or directory orde
 // --- names, symlinks, and the parts of the tree this rule does not own -------
 
 test('keeps anything the rule cannot name safely, whatever else is true about it', () => {
+  // Every row is aged and empty, so the only thing that can keep it is the name
+  // rule itself: a row that stays `keep` for being recent would prove nothing.
   const hostile: SweepEntry[] = [
-    entry({ directory: 'inbox', name: '../sessions/keep-me.jsonl' }),
-    entry({ directory: 'sessions', name: 'sub/dir.json' }),
-    entry({ directory: 'inbox', name: '' }),
-    entry({ directory: 'inbox', name: '..' }),
-    entry({ directory: 'inbox', name: '.last-sweep' }),
-    entry({ directory: 'sessions', name: '.abc.dead-pid.uuid.tmp' }),
-    entry({ directory: 'inbox', name: 'notes.txt' }),
-    entry({ directory: 'other', name: 'whatever.jsonl' }),
+    entry({ directory: 'inbox', name: '../sessions/keep-me.jsonl', modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'inbox', name: 'nested/../../victim.jsonl', modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'sessions', name: 'sub/dir.json', pid: DEAD_PID, modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'sessions', name: 'back\\slash.json', pid: DEAD_PID, modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'inbox', name: '', modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'inbox', name: '..', modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'inbox', name: '.last-sweep', modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'sessions', name: '.abc.dead-pid.uuid.tmp', pid: DEAD_PID, modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'inbox', name: 'notes.txt', modifiedAt: NOW - 40 * DAY }),
+    entry({ directory: 'other', name: 'whatever.jsonl', modifiedAt: NOW - 40 * DAY }),
   ];
 
   for (const entryToCheck of hostile) {
     const decision = action([entryToCheck, descriptor('victim')]);
     assert.equal(decision?.action, 'keep', `${entryToCheck.name} must never be deleted`);
   }
+});
+
+test('isPathSafeName refuses only what cannot be a path component, so dot files stay quiet', () => {
+  assert.equal(isPathSafeName('.last-sweep'), true);
+  assert.equal(isPathSafeName('.abc.4242.uuid.tmp'), true);
+  assert.equal(isPathSafeName('../victim.jsonl'), false);
+  assert.equal(isPathSafeName('nested/../../victim.jsonl'), false);
+  assert.equal(isPathSafeName('a\\b.jsonl'), false);
+  assert.equal(isPathSafeName('.'), false);
+  assert.equal(isPathSafeName('..'), false);
+  assert.equal(isPathSafeName(''), false);
 });
 
 test('isSweepableName refuses separators, dot segments and dot files', () => {

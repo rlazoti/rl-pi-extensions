@@ -892,6 +892,7 @@ test('registerCommands registers the Emacs feedback slash commands', async () =>
 
   assert.deepEqual([...pi.commands.keys()].sort(), [
     'emacs-feedback-address',
+    'emacs-feedback-cleanup',
     'emacs-feedback-clear',
     'emacs-feedback-help',
     'emacs-feedback-list',

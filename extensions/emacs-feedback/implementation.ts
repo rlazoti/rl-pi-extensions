@@ -2,17 +2,32 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import {
+  lstat,
   mkdir,
   readdir,
   readFile,
   rename,
   rm,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+
+import {
+  DESCRIPTOR_GRACE_MS,
+  INBOX_IDLE_MS,
+  decideSweep,
+  entryKey,
+  isPathSafeName,
+  isSweepableName,
+  summarizeSweep,
+  type SweepDirectory,
+  type SweepEntry,
+  type SweepSummary,
+} from './retention.js';
 
 const STATUS_KEY = 'emacs-feedback';
 
@@ -475,6 +490,461 @@ export function formatInboxSummary(parsed: ParsedInbox): string {
   return sections.join('\n\n---\n\n');
 }
 
+/**
+ * Retention: the filesystem side of `retention.ts`.
+ *
+ * The rule lives there; this is the part that walks `~/.pi/emacs-feedback`,
+ * asks the OS which descriptors belong to processes that still exist, and
+ * removes what the rule condemned. It runs at most once a day (see
+ * `SWEEP_INTERVAL_MS` and the `.last-sweep` state file), in the background of
+ * `session_start`, and on demand from `/emacs-feedback-cleanup`.
+ */
+
+/** How often a real sweep runs on its own; the manual command ignores it. */
+export const SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+/** A descriptor is a few hundred bytes; a larger file is not read for its pid. */
+const MAX_DESCRIPTOR_BYTES = 64 * 1024;
+
+/**
+ * Self-rotating state file — one JSON object, rewritten by every real sweep, so
+ * the once-a-day gate cannot itself accumulate. It is a dot file, which is also
+ * how the sweep tells its own bookkeeping (and a writer's temp file) apart from
+ * session residue.
+ */
+const SWEEP_STATE_FILE = '.last-sweep';
+
+export type SweepEntryKind = 'file' | 'directory' | 'symlink' | 'other';
+
+export interface SweepEntryStat {
+  size: number;
+  modifiedAt: number;
+  kind: SweepEntryKind;
+}
+
+/**
+ * The filesystem the sweep needs, injectable so a test can hand it a refusal or
+ * a race: a file the rule condemned that `unlink` will not remove, a name
+ * `readdir` would never really return, a pid that is live for the sake of the
+ * scenario. Never make a real process signal here.
+ */
+export interface SweepFileOperations {
+  readNames(dir: string): Promise<string[]>;
+  /** `lstat`, never `stat`: a symlink must be reported as one and left alone. */
+  stat(filePath: string): Promise<SweepEntryStat>;
+  readFile(filePath: string): Promise<string>;
+  writeFile(filePath: string, data: string): Promise<void>;
+  unlink(filePath: string): Promise<void>;
+}
+
+const sweepFileOperations: SweepFileOperations = {
+  async readNames(dir) {
+    return readdir(dir);
+  },
+  async stat(filePath) {
+    const info = await lstat(filePath);
+    const kind: SweepEntryKind = info.isSymbolicLink()
+      ? 'symlink'
+      : info.isFile()
+        ? 'file'
+        : info.isDirectory()
+          ? 'directory'
+          : 'other';
+    return { size: info.size, modifiedAt: info.mtimeMs, kind };
+  },
+  async readFile(filePath) {
+    return readFile(filePath, 'utf8');
+  },
+  async writeFile(filePath, data) {
+    await writeFile(filePath, data, 'utf8');
+  },
+  async unlink(filePath) {
+    await unlink(filePath);
+  },
+};
+
+/**
+ * Does `pid` name a process right now? `kill(pid, 0)` sends no signal: ESRCH
+ * means there is no such process, EPERM means there is one belonging to someone
+ * else, which counts as alive. Descriptors of a live Pi session are the whole
+ * point of the pid field (see `pi-feedback--pid-live-p` on the Emacs side).
+ */
+export function isPidLive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return isNodeError(error) && error.code === 'EPERM';
+  }
+}
+
+export interface SweepOptions {
+  storage?: StoragePaths;
+  /** Epoch milliseconds for "now", so a test (or a replay) sets the clock. */
+  now?: number;
+  /** Ignore the daily interval; this is what `/emacs-feedback-cleanup` does. */
+  force?: boolean;
+  /** Decide and report, delete nothing, rewrite no state. */
+  dryRun?: boolean;
+  pidLive?: (pid: number) => boolean;
+  operations?: SweepFileOperations;
+}
+
+export interface SweepResult {
+  /** False when the state file says a sweep already ran inside the interval. */
+  ran: boolean;
+  dryRun: boolean;
+  /** The `now` this pass used, which is what the state file recorded. */
+  ranAt: number;
+  /** What the state file said before this pass, when there was one. */
+  lastSweepAt: number | undefined;
+  summary: SweepSummary;
+  /** `readdir` names this module refuses to build a path from; empty in practice. */
+  refused: string[];
+  /** What the filesystem said no to after the rule said yes, and why. */
+  errors: string[];
+}
+
+interface SweepCandidate {
+  entry: SweepEntry;
+  filePath: string;
+}
+
+function emptySweepSummary(): SweepSummary {
+  return {
+    deletedDescriptors: 0,
+    deletedInboxes: 0,
+    deletedBytes: 0,
+    keptQueuedInboxes: 0,
+    keptDescriptors: 0,
+    keptOther: 0,
+    archiveFiles: 0,
+    archiveBytes: 0,
+  };
+}
+function isMissing(error: unknown): boolean {
+  return isNodeError(error) && error.code === 'ENOENT';
+}
+
+async function readLastSweepAt(
+  operations: SweepFileOperations,
+  statePath: string,
+): Promise<number | undefined> {
+  let text: string;
+  try {
+    text = await operations.readFile(statePath);
+  } catch {
+    return undefined; // Never swept, or the state file is unreadable: sweep.
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!isRecord(parsed) || typeof parsed.at !== 'number') return undefined;
+    return Number.isFinite(parsed.at) && parsed.at >= 0 ? parsed.at : undefined;
+  } catch {
+    return undefined; // Garbage in the state file is not a reason to stop sweeping.
+  }
+}
+
+/**
+ * List one directory as rule inputs. The structural name check comes first and
+ * reports: a name that could point outside the directory never has a path built
+ * from it, which is the one way this sweep could damage something it was never
+ * told about. Dot files after it, quietly — `.last-sweep` and a descriptor
+ * writer's temp file are ours, not residue, and not worth a warning every sweep.
+ */
+async function collectCandidates(
+  directory: SweepDirectory,
+  dir: string,
+  operations: SweepFileOperations,
+  refused: string[],
+  errors: string[],
+): Promise<SweepCandidate[]> {
+  const candidates: SweepCandidate[] = [];
+
+  let names: string[];
+  try {
+    names = await operations.readNames(dir);
+  } catch (error) {
+    if (!isMissing(error)) errors.push(`${directory}: ${errorMessage(error)}`);
+    return candidates; // A missing directory is the normal empty case.
+  }
+
+  for (const name of [...names].sort()) {
+    if (!isPathSafeName(name)) {
+      refused.push(`${directory}/${name}`);
+      continue;
+    }
+    if (name.startsWith('.')) continue;
+
+    const filePath = path.join(dir, name);
+    let info: SweepEntryStat;
+    try {
+      info = await operations.stat(filePath);
+    } catch (error) {
+      if (!isMissing(error)) errors.push(`${directory}/${name}: ${errorMessage(error)}`);
+      continue; // Raced away between readdir and stat.
+    }
+
+    if (info.kind === 'symlink') {
+      candidates.push({
+        entry: { directory, name, size: 0, modifiedAt: info.modifiedAt, isSymbolicLink: true },
+        filePath,
+      });
+      continue;
+    }
+    // Directories are structure, not residue: the archive lives in one.
+    if (info.kind !== 'file') continue;
+
+    candidates.push({
+      entry: { directory, name, size: info.size, modifiedAt: info.modifiedAt },
+      filePath,
+    });
+  }
+
+  return candidates;
+}
+
+/**
+ * The `pid` of a descriptor, or nothing when the file cannot answer. A missing
+ * pid makes the rule keep the file, which is the right way to fail: a descriptor
+ * this module cannot read is not a descriptor it should delete.
+ */
+async function readDescriptorPid(
+  candidate: SweepCandidate,
+  operations: SweepFileOperations,
+): Promise<number | undefined> {
+  const { size } = candidate.entry;
+  if (size <= 0 || size > MAX_DESCRIPTOR_BYTES) return undefined;
+
+  let data: unknown;
+  try {
+    data = JSON.parse(await operations.readFile(candidate.filePath));
+  } catch {
+    return undefined;
+  }
+
+  if (!isRecord(data) || typeof data.pid !== 'number') return undefined;
+  return Number.isInteger(data.pid) && data.pid > 0 ? data.pid : undefined;
+}
+
+/**
+ * Archive contents for the report only — `archive/<sessionId>/<bundleId>.json`,
+ * one level down. The sweep never deletes an archive file, but its size is the
+ * one number that says when the archive needs a rule of its own.
+ */
+async function collectArchiveEntries(
+  archiveDir: string,
+  operations: SweepFileOperations,
+  errors: string[],
+): Promise<SweepEntry[]> {
+  const entries: SweepEntry[] = [];
+
+  let sessionIds: string[];
+  try {
+    sessionIds = await operations.readNames(archiveDir);
+  } catch (error) {
+    if (!isMissing(error)) errors.push(`archive: ${errorMessage(error)}`);
+    return entries;
+  }
+
+  for (const sessionId of [...sessionIds].sort()) {
+    if (!isSweepableName(sessionId)) continue;
+
+    let bundleNames: string[];
+    try {
+      bundleNames = await operations.readNames(path.join(archiveDir, sessionId));
+    } catch (error) {
+      if (!isMissing(error)) errors.push(`archive/${sessionId}: ${errorMessage(error)}`);
+      continue;
+    }
+
+    for (const bundleName of [...bundleNames].sort()) {
+      if (!isSweepableName(bundleName)) continue;
+      try {
+        const info = await operations.stat(path.join(archiveDir, sessionId, bundleName));
+        if (info.kind !== 'file') continue;
+        entries.push({
+          directory: 'archive',
+          name: bundleName,
+          size: info.size,
+          modifiedAt: info.modifiedAt,
+        });
+      } catch (error) {
+        if (!isMissing(error)) errors.push(`archive/${sessionId}/${bundleName}: ${errorMessage(error)}`);
+      }
+    }
+  }
+
+  return entries;
+}
+
+/**
+ * One retention pass over `~/.pi/emacs-feedback`. Deletes nothing it has not
+ * been told to keep (see `retention.ts`), and reports what it did.
+ *
+ * Never throws for a storage problem — a missing directory, an unreadable file
+ * or a refused unlink lands in `errors`, because this runs in the background of
+ * `session_start` and a broken storage tree must not fail the session. It can
+ * still reject if the injected `operations` throws something unexpected, which
+ * is why callers also catch.
+ */
+export async function sweepStaleStorage(options: SweepOptions = {}): Promise<SweepResult> {
+  const storage = options.storage ?? storagePaths();
+  const now = options.now ?? Date.now();
+  const operations = options.operations ?? sweepFileOperations;
+  const pidLive = options.pidLive ?? isPidLive;
+  const dryRun = options.dryRun === true;
+  const refused: string[] = [];
+  const errors: string[] = [];
+
+  const statePath = path.join(storage.baseDir, SWEEP_STATE_FILE);
+  const lastSweepAt = await readLastSweepAt(operations, statePath);
+  if (!dryRun && !options.force && lastSweepAt !== undefined && now - lastSweepAt < SWEEP_INTERVAL_MS) {
+    return { ran: false, dryRun, ranAt: now, lastSweepAt, summary: emptySweepSummary(), refused, errors };
+  }
+
+  const [descriptors, inboxes, archive] = await Promise.all([
+    collectCandidates('sessions', storage.sessionsDir, operations, refused, errors),
+    collectCandidates('inbox', storage.inboxDir, operations, refused, errors),
+    collectArchiveEntries(storage.archiveDir, operations, errors),
+  ]);
+
+  for (const candidate of descriptors) {
+    candidate.entry.pid = await readDescriptorPid(candidate, operations);
+  }
+
+  const livePids = new Set<number>();
+  for (const { entry } of descriptors) {
+    const { pid } = entry;
+    if (pid === undefined || livePids.has(pid)) continue;
+    // A probe that cannot answer leaves the pid live, which keeps both files.
+    let live = true;
+    try {
+      live = pidLive(pid);
+    } catch {
+      live = true;
+    }
+    if (live) livePids.add(pid);
+  }
+
+  const entries: SweepEntry[] = [
+    ...descriptors.map((candidate) => candidate.entry),
+    ...inboxes.map((candidate) => candidate.entry),
+    ...archive,
+  ];
+  const decisions = decideSweep(entries, {
+    now,
+    livePids,
+    descriptorGraceMs: DESCRIPTOR_GRACE_MS,
+    inboxIdleMs: INBOX_IDLE_MS,
+  });
+
+  if (!dryRun) {
+    for (const candidate of [...descriptors, ...inboxes]) {
+      const key = entryKey(candidate.entry);
+      if (decisions.get(key)?.action !== 'delete') continue;
+
+      try {
+        await operations.unlink(candidate.filePath);
+      } catch (error) {
+        if (isMissing(error)) continue; // A concurrent sweep already removed it.
+        // The rule asked, the filesystem refused: report what is really on disk.
+        decisions.set(key, { action: 'keep', reason: `not removed: ${errorMessage(error)}` });
+        errors.push(`${candidate.entry.directory}/${candidate.entry.name}: ${errorMessage(error)}`);
+      }
+    }
+  }
+
+  const summary = summarizeSweep(entries, decisions);
+
+  // Recorded whenever the pass had anything to judge. An empty or missing tree
+  // has no cost to remember, and writing the first file in a directory that may
+  // not exist would report a failure nobody can act on.
+  if (!dryRun && entries.length > 0) {
+    try {
+      await operations.writeFile(
+        statePath,
+        `${JSON.stringify({ at: now, removed: summary.deletedDescriptors + summary.deletedInboxes })}\n`,
+      );
+    } catch (error) {
+      // Without the state file the next session sweeps again, which is wasteful
+      // but safe; saying so beats silently sweeping on every start.
+      errors.push(`${SWEEP_STATE_FILE}: ${errorMessage(error)}`);
+    }
+  }
+
+  return { ran: true, dryRun, ranAt: now, lastSweepAt, summary, refused, errors };
+}
+
+/** Bytes as one short token, so the report stays a line even at a gigabyte. */
+export function formatByteCount(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+
+  const units = ['KB', 'MB', 'GB'];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}
+
+/** A timestamp the report can print without a locale or a timezone dependency. */
+export function formatSweepTimestamp(at: number): string {
+  const date = new Date(at);
+  return Number.isFinite(date.getTime())
+    ? date.toISOString().slice(0, 16).replace('T', ' ')
+    : 'unknown';
+}
+
+function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : pluralForm}`;
+}
+
+/**
+ * The sweep as one line, for the notice at `session_start` and for
+ * `/emacs-feedback-cleanup`. A dry run says "would", because that is all a dry
+ * run did, and the kept counts explain what the rule chose not to touch.
+ */
+export function formatSweepReport(result: SweepResult): string {
+  const { summary } = result;
+
+  if (!result.ran) {
+    return `Emacs feedback retention: last swept ${formatSweepTimestamp(
+      result.lastSweepAt ?? result.ranAt,
+    )} UTC; it runs once a day, or now with /emacs-feedback-cleanup.`;
+  }
+
+  const kept = result.dryRun ? 'keeps' : 'kept';
+  const parts = [
+    result.dryRun ? 'Emacs feedback retention (dry run): would remove' : 'Emacs feedback retention: removed',
+    ` ${plural(summary.deletedDescriptors, 'stale descriptor')} and`,
+    ` ${plural(summary.deletedInboxes, 'empty inbox', 'empty inboxes')} (${formatByteCount(summary.deletedBytes)});`,
+    ` ${kept} ${plural(summary.keptDescriptors, 'descriptor')} (live session, grace, or unreadable pid),`,
+    ` ${plural(summary.keptQueuedInboxes, 'inbox', 'inboxes')} with queued feedback,`,
+    ` ${plural(summary.keptOther, 'recent entry', 'recent entries')};`,
+    ` archive: ${plural(summary.archiveFiles, 'file')} (${formatByteCount(summary.archiveBytes)}).`,
+  ].join('');
+
+  const notes = [];
+  if (result.errors.length > 0) {
+    // Name the first failure: "3 problems" alone would hide that the storage
+    // tree is unwritable, which is the thing a reader can act on.
+    notes.push(`${plural(result.errors.length, 'problem')}: ${result.errors[0]}`);
+  }
+  if (result.refused.length > 0) {
+    notes.push(`${plural(result.refused.length, 'name')} refused`);
+  }
+  if (result.lastSweepAt !== undefined) {
+    notes.push(`previous sweep ${formatSweepTimestamp(result.lastSweepAt)} UTC`);
+  }
+
+  return notes.length > 0 ? `${parts} ${notes.join('; ')}.` : parts;
+}
+
 export async function refreshStatus(
   ctx: CommandContextLike,
   descriptor: SessionDescriptor,
@@ -632,7 +1102,16 @@ export function registerCommands(
           return;
         }
 
-        const content = formatInboxSummary(parsed);
+        let content = formatInboxSummary(parsed);
+        // One line about what the storage tree is holding, from a pass that
+        // deletes nothing: the notes are the point of this command, so a
+        // retention report that cannot be produced stays quiet.
+        try {
+          content = `${content}\n\n${formatSweepReport(await sweepStaleStorage({ storage, dryRun: true }))}`;
+        } catch {
+          // Reported by /emacs-feedback-cleanup, which is where the numbers matter.
+        }
+
         await sendDisplayMessage(pi, ctx, 'emacs-feedback-list', content);
         await refreshStatus(ctx, descriptor, storage);
       });
@@ -678,6 +1157,31 @@ export function registerCommands(
         await notify(pi, ctx, 'Cleared queued Emacs feedback', 'info');
         await refreshStatus(ctx, descriptor, storage);
       });
+    },
+  });
+
+  pi.registerCommand('emacs-feedback-cleanup', {
+    description: 'Remove leftover descriptors and empty inboxes from dead sessions',
+    handler: async (_args, ctx) => {
+      // Storage-wide, so it works with no descriptor: the residue this removes is
+      // mostly from sessions that are not running any more.
+      let result: SweepResult;
+      try {
+        result = await sweepStaleStorage({ storage, force: true });
+      } catch (error) {
+        await notify(pi, ctx, `Emacs feedback cleanup failed: ${errorMessage(error)}`, 'error');
+        return;
+      }
+
+      await notify(
+        pi,
+        ctx,
+        formatSweepReport(result),
+        result.errors.length > 0 ? 'warning' : 'info',
+      );
+
+      const descriptor = getDescriptor();
+      if (descriptor) await refreshStatus(ctx, descriptor, storage);
     },
   });
 
@@ -747,9 +1251,16 @@ function emacsFeedbackHelpText(): string {
     '',
     'Commands',
     '- /emacs-feedback-address: send queued Emacs feedback to the assistant.',
-    '- /emacs-feedback-list: display queued notes and malformed inbox lines.',
+    '- /emacs-feedback-list: display queued notes, malformed inbox lines, and a retention report.',
     '- /emacs-feedback-clear: discard queued inbox content.',
+    '- /emacs-feedback-cleanup: remove stale session descriptors and empty inboxes now.',
     '- /emacs-feedback-help: show this help.',
+    '',
+    'Storage',
+    '- ~/.pi/emacs-feedback/inbox holds bundles that were sent but not addressed yet.',
+    '- ~/.pi/emacs-feedback/archive holds every bundle that was sent to the assistant.',
+    '- Descriptors of sessions whose process is gone, and inboxes that hold nothing, are swept',
+    '  once a day. A bundle that was never addressed is never deleted, at any age.',
     '',
     'V1 uses local JSONL files under ~/.pi/emacs-feedback and does not auto-trigger assistant turns from Emacs.',
   ].join('\n');
@@ -838,6 +1349,24 @@ export function registerSessionLifecycle(
         'error',
       );
     }
+
+    // The daily retention pass, off the critical path: it removes the residue of
+    // sessions that died without session_shutdown (see sweepStaleStorage), and
+    // nothing here waits for it. It reports only when it changed something or
+    // could not, so an ordinary start stays silent.
+    void sweepStaleStorage({ storage })
+      .then((result) => {
+        if (!result.ran) return;
+        const removed = result.summary.deletedDescriptors + result.summary.deletedInboxes;
+        if (removed === 0 && result.errors.length === 0) return;
+        return notify(
+          pi,
+          ctx,
+          formatSweepReport(result),
+          result.errors.length > 0 ? 'warning' : 'info',
+        );
+      })
+      .catch(() => undefined);
   });
 
   if (supportsSessionName) {
