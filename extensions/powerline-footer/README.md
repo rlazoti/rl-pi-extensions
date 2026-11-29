@@ -107,6 +107,12 @@ Segments: `pi`, `model`, `thinking`, `path`, `dev_tree`, `git`, `subagents`,
 - **Git status** is fetched asynchronously with a 5s TTL, and invalidated on
   file write/edit tool calls and on bash commands likely to change branch.
   Read-only probes set `GIT_OPTIONAL_LOCKS=0` themselves.
+- **Responsive bar** — both rows pack in the preset's own order, and a segment
+  too wide for what is left is skipped rather than ending the row: a narrower
+  one behind it still takes the free columns. A segment that fits neither row
+  (a long path in a 70-column terminal) is the only thing not shown. That means
+  the branch keeps its place on the top bar; it does not guarantee it — a path
+  long enough to fill the row will still push what follows below.
 - **Stash auto-restore** only fires when the editor is still empty after the run.
   History persists to `~/.pi/agent/powerline-footer/stash-history.json` (12 most
   recent).

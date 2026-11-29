@@ -599,9 +599,12 @@ export function buildContentFromParts(
 }
 
 /**
- * Responsive segment layout - fits segments into top bar, overflows to
- * secondary row. When terminal is wide enough, secondary segments move up to
- * top bar. When narrow, top bar segments overflow down to secondary row.
+ * Responsive segment layout - fits segments into the top bar, overflows the
+ * rest to the secondary row. Both rows pack greedily in the preset's own order:
+ * a segment too wide for what is left is skipped, and a later, narrower one
+ * still takes the free columns. Stopping the row at the first rejection is what
+ * hid the git branch on a 110-column bar with 44 columns still empty — the path
+ * segment alone is ~55 wide.
  */
 export function computeResponsiveLayout(
   ctx: SegmentContext,
@@ -634,40 +637,32 @@ export function computeResponsiveLayout(
     return { topContent: "", secondaryContent: "" };
   }
 
-  // Calculate how many segments fit in top bar
-  // Account for: leading space (1) + trailing space (1) = 2 chars overhead
+  // Calculate how many segments fit in the row, counting the separator between
+  // neighbours only: leading space (1) + trailing space (1) = 2 chars overhead.
   const baseOverhead = 2;
-  let currentWidth = baseOverhead;
-  const topSegments: string[] = [];
-  const overflowSegments: { content: string; width: number }[] = [];
-  let overflow = false;
-
-  for (const seg of renderedSegments) {
-    const neededWidth = seg.width + (topSegments.length > 0 ? sepWidth : 0);
-
-    if (!overflow && currentWidth + neededWidth <= availableWidth) {
-      topSegments.push(seg.content);
-      currentWidth += neededWidth;
-    } else {
-      overflow = true;
-      overflowSegments.push(seg);
+  const packRow = (
+    segments: { content: string; width: number }[],
+  ): { placed: string[]; rest: { content: string; width: number }[] } => {
+    let usedWidth = baseOverhead;
+    const placed: string[] = [];
+    const rest: { content: string; width: number }[] = [];
+    for (const seg of segments) {
+      const neededWidth = seg.width + (placed.length > 0 ? sepWidth : 0);
+      if (usedWidth + neededWidth <= availableWidth) {
+        placed.push(seg.content);
+        usedWidth += neededWidth;
+      } else {
+        rest.push(seg);
+      }
     }
-  }
+    return { placed, rest };
+  };
 
-  // Fit overflow segments into secondary row (same width constraint)
-  // Stop at first non-fitting segment to preserve ordering
-  let secondaryWidth = baseOverhead;
-  const secondarySegments: string[] = [];
-
-  for (const seg of overflowSegments) {
-    const neededWidth = seg.width + (secondarySegments.length > 0 ? sepWidth : 0);
-    if (secondaryWidth + neededWidth <= availableWidth) {
-      secondarySegments.push(seg.content);
-      secondaryWidth += neededWidth;
-    } else {
-      break;
-    }
-  }
+  const { placed: topSegments, rest: overflowSegments } = packRow(renderedSegments);
+  // Same rule on the secondary row, so one wide segment in the overflow list
+  // cannot hide the ones behind it there either. A segment too wide for either
+  // row is the only one that goes unshown.
+  const { placed: secondarySegments } = packRow(overflowSegments);
 
   return {
     topContent: buildContentFromParts(topSegments, presetDef),

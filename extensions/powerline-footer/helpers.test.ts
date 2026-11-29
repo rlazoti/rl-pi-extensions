@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it, beforeEach, afterEach, mock } from "node:test";
-import { mkdtempSync, readFileSync, existsSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, writeFileSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -714,7 +714,73 @@ describe("segment layout", () => {
     assert.notEqual(out.secondaryContent, "");
   });
 
-  it("computeResponsiveLayout drops trailing overflow segments that don't fit", () => {
+  it("computeResponsiveLayout keeps a later segment on the row a wider one was skipped from", () => {
+    // The packing rule, stated with widths measured here rather than hardcoded:
+    // a segment too wide for what is left is skipped, and a narrower one behind
+    // it still takes the free columns. Latching the overflow at the first
+    // rejection used to drop both of these to the secondary row.
+    const wide = renderSegmentWithWidth("thinking", baseCtx);
+    const narrow = renderSegmentWithWidth("time", baseCtx);
+    assert.ok(narrow.width < wide.width, "the case needs a narrower segment behind a wider one");
+
+    const out = computeResponsiveLayout(
+      baseCtx,
+      { separator: "slash", leftSegments: ["thinking", "time"], rightSegments: [] },
+      2 + wide.width - 1, // one column short of the wide segment, roomy for the narrow one
+    );
+
+    assert.ok(!out.topContent.includes(wide.content), "the wide segment does not fit");
+    assert.ok(out.topContent.includes(narrow.content), `the narrow segment should have fit: ${out.topContent}`);
+    // At this width the wide segment fits neither row — an empty row is the
+    // same width as the one it was rejected from — so it is the one thing that
+    // is legitimately unshown. The case where a rejected segment does land
+    // below, because a prefix took the room, is the path case below.
+    assert.ok(!out.secondaryContent.includes(wide.content), "it cannot fit a row it cannot fit");
+  });
+
+  it("computeResponsiveLayout keeps the git branch on the top bar when the path no longer fits", () => {
+    // The shape a 110-column terminal actually produces: a long path in front
+    // of the branch. Losing the branch there is what this was filed for.
+    const tmp = mkdtempSync(join(tmpdir(), "powerline-narrow-"));
+    const nested = join(tmp, "work", "trees", "app", "services", "billing-api");
+    mkdirSync(nested, { recursive: true });
+    const previous = process.cwd();
+    process.chdir(nested);
+    try {
+      const withBranch: SegmentContext = {
+        ...baseCtx,
+        git: { branch: "main", staged: 0, unstaged: 0, untracked: 0 },
+      };
+      const widthOf = (id: Parameters<typeof renderSegmentWithWidth>[0]) =>
+        renderSegmentWithWidth(id, withBranch).width;
+      const pathWidth = widthOf("path");
+      const separatorWidth = 3; // the "slash" glyph plus a space on either side
+      // Two segments in front, then the path, two columns short of fitting.
+      const prefixWidth = 2 + widthOf("hostname") + separatorWidth + widthOf("thinking");
+      assert.ok(widthOf("git") <= pathWidth - 2, "a deep path should out-widen a short branch");
+
+      const out = computeResponsiveLayout(
+        withBranch,
+        {
+          separator: "slash",
+          leftSegments: ["hostname", "thinking", "path", "git"],
+          rightSegments: [],
+        },
+        prefixWidth + separatorWidth + pathWidth - 2,
+      );
+
+      assert.ok(out.topContent.includes("main"), `the branch should stay on the top bar: ${out.topContent}`);
+      assert.ok(
+        out.secondaryContent.includes("billing-api"),
+        `the path should overflow to the secondary row: ${out.secondaryContent}`,
+      );
+    } finally {
+      process.chdir(previous);
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("computeResponsiveLayout leaves unshown only what fits neither row", () => {
     // Width small enough that overflow segments won't all fit either.
     const out = computeResponsiveLayout(
       baseCtx,
@@ -726,9 +792,12 @@ describe("segment layout", () => {
       },
       12,
     );
-    // The layout must not throw and must produce some content.
-    assert.equal(typeof out.topContent, "string");
-    assert.equal(typeof out.secondaryContent, "string");
+    const shown = (out.topContent.match(/think:off/g) ?? []).length
+      + (out.secondaryContent.match(/think:off/g) ?? []).length;
+    // One per row: a row of 12 takes 2 + 9, and a second would need 3 more for
+    // the separator plus another 9. Everything else has nowhere to go and must
+    // not be squeezed in.
+    assert.equal(shown, 2, `expected one segment per row: ${out.topContent} / ${out.secondaryContent}`);
   });
 });
 
