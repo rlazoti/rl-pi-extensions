@@ -20,6 +20,7 @@ Personal Pi coding agent extensions, managed as a single package with a TUI for 
 | **context-viewer** | `/context`: browse the context window — the measured token total split by category (system prompt, tool schemas, tool calls and results, thinking, messages), the system prompt as the model got it, every tool's parameters, every message, and a raw JSON view. `/context changes` compares the last two recorded prompt and tool loadouts. Costs per category are estimated and scaled to the measured total, and the panel says which is which |
 | **[command-watchdog](extensions/command-watchdog/README.md)** | Warns after a minute and gives agent Bash calls a five-minute default deadline. Explicit timeouts and human shell commands are unchanged |
 | **[catchup](extensions/catchup/README.md)** | `/catchup`: see which local commits since your session's Git checkpoint touch files you were working on |
+| **[powerline-footer](extensions/powerline-footer/README.md)** | Powerline-style status bar drawn in the editor's top border: seven presets, per-segment theming, `Alt+S` stash with a 12-entry history, model profiles on `Alt+Shift+Tab`, a welcome overlay that says what loaded. Git status is fetched off the render path with a 5s TTL and `GIT_OPTIONAL_LOCKS=0`, so a repaint never blocks or touches your index. The `dev_tree` segment is off until you point it at your own layout (`powerlineDevRoot`) |
 
 ## Usage
 
