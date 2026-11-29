@@ -190,6 +190,12 @@ export function getAvailableExtensions(monorepoRoot: string): ExtensionDescripto
 			description: "Show local commits since a Pi session's Git checkpoint, with file overlaps first",
 			path: join(monorepoRoot, "extensions", "catchup"),
 		},
+		{
+			name: "powerline-footer",
+			label: "powerline-footer",
+			description: "Powerline status bar in the editor border, with stash, model profiles and a welcome overlay",
+			path: join(monorepoRoot, "extensions", "powerline-footer"),
+		},
 	];
 }
 
