@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **scan-guard:** A broad scan on the line after an arithmetic shift inside `$( … )` is warned about. In `echo $((1<<2))` followed by `find ~ -name x`, the segmenter used the paren as the line start, so the shift test could not see the `((` that had already opened, read `<<2))` as a here-document tagged `2`, found no line saying `2`, and stopped trusting every line after it — which means allow. The line start is now the last real separator, which is what the comment above the variable always said. Measured over the 12,763 commands this machine's sessions recorded: 0 verdicts moved, the same 21 commands stayed untrusted, and all 29 hand-labelled broad scans stayed caught.
+
+- **tests:** A drift guard for the shared shell parser. `scan-guard` and `co-authored-by-ai` read the same command strings, and until recently each carried its own walk over quotes, comments and here-documents, with a different gap in each. `tests/shared-parser.test.ts` fails if either reader stops importing the rules from `extensions/shell-command.ts`, defines one locally, or loses a shape the divergence used to break.
+
 ## [1.14.0] - 2026-11-28
 
 ### Added

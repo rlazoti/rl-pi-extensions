@@ -140,10 +140,43 @@ half had a gap the other had closed: this one read `echo $((1<<2)); find ~` and
 command containing them, and glued the command after a terminator onto the opener
 line (`cat <<A && echo hi` became one segment, so `echo`'s scan was invisible);
 that one treats `<<` in arithmetic as a shift and queues bodies to the newline
-that ends the opening line, but has no reason to nest `$( … )` or read backticks,
-which only root extraction needs and so still live here, on top of the core.
-There is now one answer to "is this byte code", and those rules are tested
-directly in `tests/shell-command.test.ts`.
+that ends the opening line. What still lives here, on top of that core, is the
+nesting of `( … )` and `$( … )` — which decides where a root operand starts — and
+the choice to treat backticks as opaque. There is now one answer to "is this byte
+code", those rules are tested directly in `tests/shell-command.test.ts`, and
+`tests/shared-parser.test.ts` fails if either reader grows its own walk again.
+
+A fourth gap of the same family was found on 2026-11-28 by mutating the parser and
+watching which tests survived: the segmenter moved its line start to every `(`, so
+in `echo $((1<<2))` the shift test could not see the `((` that had already opened,
+read `<<2))` as a body tagged `2`, never found the terminator, and stopped trusting
+every line after it — a scan on the next line ran unwarned. The line start is the
+last real separator now, which is what the comment above it always said.
+
+### What a scan can still hide behind
+
+Four shapes really do run a scan in bash and really are not seen. Each was measured
+over the 12,763 commands this machine's sessions recorded: a deliberately naive "this
+string contains a broad scan" detector was run over every command the guard allowed,
+and the candidates were then re-checked position by position, by hand and by
+`commandSegments`. The last column is candidates → real misses. Every real count is 0,
+so none of these is worth a parser change today. The first two are not even worth the
+risk: for the injector to see a scan inside `"$( … )"` it would have to accept
+inserting `--trailer` there too, trading a warning that has never fired for a corrupted
+commit that would fire every time.
+
+| bash runs | what the guard sees | candidates → real misses |
+|---|---|---|
+| `echo "$(find ~ -name x)"` | one segment, `echo` — the substitution sits inside a quoted run | 5 → 0 (each had `-maxdepth`, or its scan was outside the quotes) |
+| <code>X=\`find ~ -name x\`</code> | one segment, `X=` — backticks are opaque | 1 → 0 (the backticked text was a commit message quoting a command) |
+| `if true; then find ~ -name x; fi` | a segment that starts with `if`, which is not a command it classifies | 112 → 0 (no allowed command had a broad unbounded scan inside a segment that began with a control word) |
+| `X=$(cat <<A` … `A)` | bash closes the body at `A` and reads `)` as the substitution; this parser wants the tag alone on its line, so the body never ends and nothing after it is trusted | 0 of the 21 commands the parser already refuses to trust |
+
+The unquoted forms are read: `echo $(find ~ -name x)` warns, and so does a `for`
+list over `$(find ~ …)`. So these are narrow escapes rather than "substitutions are
+invisible", and all four are pinned as limits in `classify.test.ts` and
+`tests/shared-parser.test.ts` — tightening one has to pass a test that names the
+number above, which is the thing that gets re-measured instead of assumed.
 
 One policy question stays separate, and is asked out loud: `consumeHeredocBodies`
 is called here with `shellFedAsData: true`, so a body handed to a shell is data,
@@ -154,7 +187,11 @@ corpus run, not a parser change. Reconciling the two walkers also changed nothin
 observable: `verdictForCommand` returns the same action for all 12,763 records,
 although 2,394 of them now segment differently (the boundaries above), 3 are now
 "cannot trust" where they used to parse and 10 are read where they used to be
-refused — all of them `allow` either way, since being unsure means allowing.
+refused — all of them `allow` either way, since being unsure means allowing. The
+line-start fix of 2026-11-28 was measured the same way: 0 of 12,763 verdicts moved,
+the same 21 commands stayed untrusted, and all 29 hand-labelled broad scans stayed
+caught. What changed is a shape this machine has never typed and a future session
+might.
 
 ## The numbers
 
