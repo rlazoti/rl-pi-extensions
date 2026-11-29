@@ -966,12 +966,24 @@ diff --git a/app/models/bar.rb b/app/models/bar.rb
         (should (= (length lines) 2))
         (should (equal (alist-get 'bundleId appended) (alist-get 'bundleId bundle)))))))
 
-(ert-deftest pi-feedback-append-bundle-errors-when-inbox-is-missing ()
+(ert-deftest pi-feedback-append-bundle-creates-a-missing-inbox-and-its-directory ()
+  ;; Pi no longer pre-creates an inbox at session_start, so the first send has to
+  ;; create the file and any missing parent directory itself.
   (pi-feedback-test--with-temp-directory root
-    (let* ((missing (expand-file-name "missing.jsonl" root))
-           (descriptor (pi-feedback-test--descriptor :inboxPath missing)))
-      (should-error (pi-feedback--append-bundle descriptor '((version . 1))) :type 'user-error)
-      (should-not (file-exists-p missing)))))
+    (let* ((missing (expand-file-name "inbox/new-session.jsonl" root))
+           (descriptor (pi-feedback-test--descriptor :inboxPath missing))
+           (bundle (pi-feedback--bundle root (list (pi-feedback-test--note)))))
+      (should-not (file-exists-p missing))
+      (pi-feedback--append-bundle descriptor bundle)
+      (should (file-exists-p missing))
+      (let* ((lines (split-string (pi-feedback-test--read-file missing) "\n" t))
+             (written (json-parse-string (car lines) :object-type 'alist :array-type 'list)))
+        (should (= (length lines) 1))
+        (should (equal (alist-get 'bundleId written) (alist-get 'bundleId bundle)))))))
+
+(ert-deftest pi-feedback-append-bundle-errors-when-descriptor-has-no-inbox-path ()
+  (let ((descriptor (pi-feedback-test--descriptor :inboxPath nil)))
+    (should-error (pi-feedback--append-bundle descriptor '((version . 1))) :type 'user-error)))
 
 (ert-deftest pi-feedback-send-appends-bundle-and-clears-local-notes-after-success ()
   (pi-feedback-test--with-isolated-state
@@ -1001,23 +1013,48 @@ diff --git a/app/models/bar.rb b/app/models/bar.rb
           (should (= (length notes) 1))
           (should (equal (alist-get 'feedback (car notes)) "Ship this note.")))))))
 
-(ert-deftest pi-feedback-send-keeps-local-notes-when-inbox-is-missing ()
+(ert-deftest pi-feedback-send-creates-a-missing-inbox-and-clears-local-notes ()
+  ;; Pi no longer pre-creates an inbox at session_start, so a first send to a
+  ;; freshly registered session must create the file rather than refuse.
   (pi-feedback-test--with-isolated-state
     (pi-feedback-test--with-temp-directory root
-      (let* ((missing (expand-file-name "missing.jsonl" root))
-             (descriptor (pi-feedback-test--descriptor :sessionId "session-send-missing"
+      (let* ((inbox (expand-file-name "inbox/fresh-session.jsonl" root))
+             (descriptor (pi-feedback-test--descriptor :sessionId "session-send-create"
                                                        :projectRoot root
                                                        :cwd root
-                                                       :inboxPath missing))
+                                                       :inboxPath inbox))
              (default-directory root))
+        (should-not (file-exists-p inbox))
+        (pi-feedback--set-notes root (list (pi-feedback-test--note :feedback "Ship this note.")))
+        (cl-letf (((symbol-function 'project-current) (lambda (&rest _args) nil))
+                  ((symbol-function 'pi-feedback--choose-session) (lambda (_project-root) descriptor)))
+          (pi-feedback-send))
+        (should-not (pi-feedback--notes root))
+        (let* ((lines (split-string (pi-feedback-test--read-file inbox) "\n" t))
+               (written (json-parse-string (car lines) :object-type 'alist :array-type 'list)))
+          (should (= (length lines) 1))
+          (should (equal (alist-get 'projectRoot written) (pi-feedback--normalize-directory root))))))))
+
+(ert-deftest pi-feedback-send-keeps-local-notes-when-the-inbox-cannot-be-created ()
+  ;; The failure mode is now "could not create", not "file absent": the parent is
+  ;; an ordinary file, so the append signals and the notes stay queued.
+  (pi-feedback-test--with-isolated-state
+    (pi-feedback-test--with-temp-directory root
+      (let* ((blocked (expand-file-name "blocked/inbox.jsonl" root))
+             (descriptor (pi-feedback-test--descriptor :sessionId "session-send-blocked"
+                                                       :projectRoot root
+                                                       :cwd root
+                                                       :inboxPath blocked))
+             (default-directory root))
+        (pi-feedback-test--write-file (expand-file-name "blocked" root) "not a directory")
         (pi-feedback--set-notes root (list (pi-feedback-test--note :feedback "Keep this note.")))
         (cl-letf (((symbol-function 'project-current) (lambda (&rest _args) nil))
                   ((symbol-function 'pi-feedback--choose-session) (lambda (_project-root) descriptor)))
-          (should-error (pi-feedback-send) :type 'user-error))
+          (should-error (pi-feedback-send) :type 'file-error))
         (let ((notes (pi-feedback--notes root)))
           (should (= (length notes) 1))
           (should (equal (alist-get 'feedback (car notes)) "Keep this note.")))
-        (should-not (file-exists-p missing))))))
+        (should-not (file-exists-p blocked))))))
 
 (ert-deftest pi-feedback-format-note-location-prefers-precomputed-location ()
   (should (equal (pi-feedback--format-note-location
@@ -1186,17 +1223,18 @@ diff --git a/app/models/bar.rb b/app/models/bar.rb
 (ert-deftest pi-feedback-note-management-failed-send-preserves-next-id ()
   (pi-feedback-test--with-isolated-state
     (pi-feedback-test--with-temp-directory root
-      (let* ((missing (expand-file-name "missing.jsonl" root))
+      (let* ((blocked (expand-file-name "blocked/inbox.jsonl" root))
              (descriptor (pi-feedback-test--descriptor :sessionId "session-send-missing"
                                                        :projectRoot root
                                                        :cwd root
-                                                       :inboxPath missing))
+                                                       :inboxPath blocked))
              (default-directory root))
+        (pi-feedback-test--write-file (expand-file-name "blocked" root) "not a directory")
         (pi-feedback--set-notes root (list (pi-feedback-test--note :id 5)))
         (cl-letf (((symbol-function 'project-current) (lambda (&rest _args) nil))
                   ((symbol-function 'pi-feedback--choose-session)
                    (lambda (_project-root) descriptor)))
-          (should-error (pi-feedback-send) :type 'user-error))
+          (should-error (pi-feedback-send) :type 'file-error))
         (should (= (gethash (pi-feedback--normalize-directory root)
                             pi-feedback--next-ids)
                    6))))))

@@ -10,7 +10,8 @@
 
 ;; Capture feedback for selected regions in file-backed source buffers, queue the
 ;; notes per project root, and append a JSONL bundle to a matching terminal Pi
-;; session inbox.
+;; session inbox.  The inbox file is created by the first send rather than by the
+;; Pi session start, so sessions without feedback leave no files behind.
 
 ;;; Code:
 
@@ -575,12 +576,17 @@ Append session id prefixes only when human-readable base labels collide."
            (cdr (assoc choice choices)))))))
 
 (defun pi-feedback--append-bundle (descriptor bundle)
-  "Append BUNDLE as one JSONL line to DESCRIPTOR's existing inbox."
+  "Append BUNDLE as one JSONL line to DESCRIPTOR's inbox, creating it when absent.
+
+Pi writes a session descriptor without creating an inbox file, so a session
+that never receives feedback leaves nothing behind.  The first send therefore
+creates the inbox, and with it any missing parent directory."
   (let ((inbox-path (pi-feedback--alist-value 'inboxPath descriptor)))
     (unless (stringp inbox-path)
       (user-error "Pi session descriptor is missing an inbox path"))
-    (unless (file-exists-p inbox-path)
-      (user-error "Pi feedback inbox is missing: %s" inbox-path))
+    (let ((inbox-dir (file-name-directory inbox-path)))
+      (when inbox-dir
+        (make-directory inbox-dir t)))
     (let ((json-encoding-pretty-print nil)
           (coding-system-for-write 'utf-8-unix))
       (write-region (concat (json-encode bundle) "\n") nil inbox-path 'append 'silent))))

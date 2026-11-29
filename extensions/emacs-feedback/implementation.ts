@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import {
   mkdir,
-  open,
   readdir,
   readFile,
   rename,
@@ -228,8 +227,10 @@ export async function createSessionDescriptor(
   await mkdir(storage.archiveDir, { recursive: true });
 
   const inboxPath = path.join(storage.inboxDir, `${sessionId}.jsonl`);
-  const inboxHandle = await open(inboxPath, 'a');
-  await inboxHandle.close();
+  // No inbox file is created here: an empty inbox per session was the one thing
+  // that accumulated forever (every started session left a zero-byte file that
+  // nothing ever deleted). The Emacs client creates the inbox on the first send
+  // (pi-feedback--append-bundle), and readInbox treats a missing file as empty.
 
   const sessionName = normalizeSessionName(options.sessionName);
   const descriptor: SessionDescriptor = {

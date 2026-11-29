@@ -212,7 +212,7 @@ test('resolveProjectRoot falls back to the normalized cwd outside a git repo', a
   assert.equal(emacsFeedback.resolveProjectRoot(cwd), emacsFeedback.normalizeDirectory(cwd));
 });
 
-test('createSessionDescriptor creates storage, inbox, and descriptor JSON', async () => {
+test('createSessionDescriptor creates storage and descriptor without an inbox file', async () => {
   const home = await makeTempDir('emacs-feedback-home-');
   const repoRoot = await makeGitRepo();
   const cwd = path.join(repoRoot, 'nested');
@@ -230,7 +230,9 @@ test('createSessionDescriptor creates storage, inbox, and descriptor JSON', asyn
   assert.equal(await pathExists(storage.sessionsDir), true);
   assert.equal(await pathExists(storage.inboxDir), true);
   assert.equal(await pathExists(storage.archiveDir), true);
-  assert.equal(await fs.readFile(path.join(storage.inboxDir, 'session-abc.jsonl'), 'utf8'), '');
+  // The inbox is created by the Emacs client on the first send. Pre-creating it
+  // here left one zero-byte file per started session that nothing ever deleted.
+  assert.equal(await pathExists(path.join(storage.inboxDir, 'session-abc.jsonl')), false);
   assert.deepEqual(JSON.parse(await fs.readFile(descriptorPath, 'utf8')), descriptor);
   assert.deepEqual(descriptor, {
     version: 1,
@@ -549,10 +551,33 @@ test('registerSessionLifecycle persists startup and changed names, clears names,
   assert.equal('sessionName' in JSON.parse(await fs.readFile(descriptorPath, 'utf8')), false);
 
   const inboxPath = getDescriptor().inboxPath;
+  // Queued feedback, not an empty inbox: shutdown must keep what was already sent.
+  const queued = { ...bundleA, bundleId: 'bundle-survives-shutdown' };
+  await writeInbox(getDescriptor(), [JSON.stringify(queued)]);
   await pi.events.get('session_shutdown')();
   assert.equal(getDescriptor(), undefined);
   assert.equal(await pathExists(descriptorPath), false);
-  assert.equal(await pathExists(inboxPath), true);
+  assert.equal(await fs.readFile(inboxPath, 'utf8'), JSON.stringify(queued));
+});
+
+test('registerSessionLifecycle shutdown leaves a never-used session with no inbox', async () => {
+  const home = await makeTempDir('emacs-feedback-home-');
+  const storage = storagePaths(home);
+  const pi = makeFakePi();
+  const ctx = makeFakeCtx();
+  const getDescriptor = emacsFeedback.registerSessionLifecycle(pi, storage, {
+    home,
+    cwd: home,
+    sessionId: 'session-unused-shutdown',
+    now: '2026-07-16T20:32:00.000Z',
+  });
+
+  await pi.events.get('session_start')({}, ctx);
+  const inboxPath = getDescriptor().inboxPath;
+  await pi.events.get('session_shutdown')();
+
+  assert.equal(await pathExists(path.join(storage.sessionsDir, 'session-unused-shutdown.json')), false);
+  assert.equal(await pathExists(inboxPath), false);
 });
 
 test('registerSessionLifecycle serializes concurrent name changes in invocation order', async () => {
@@ -664,7 +689,7 @@ test('registerSessionLifecycle works without getSessionName and does not subscri
   await pi.events.get('session_start')({}, makeFakeCtx());
 
   assert.equal('sessionName' in getDescriptor(), false);
-  assert.equal(await pathExists(getDescriptor().inboxPath), true);
+  assert.equal(await pathExists(getDescriptor().inboxPath), false);
   assert.equal(pi.events.has('session_info_changed'), false);
 });
 
@@ -686,7 +711,7 @@ test('registerSessionLifecycle continues unnamed when getSessionName throws', as
   await pi.events.get('session_start')({}, makeFakeCtx());
 
   assert.equal('sessionName' in getDescriptor(), false);
-  assert.equal(await pathExists(getDescriptor().inboxPath), true);
+  assert.equal(await pathExists(getDescriptor().inboxPath), false);
   assert.equal(pi.events.has('session_info_changed'), true);
 });
 
