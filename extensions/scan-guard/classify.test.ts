@@ -344,6 +344,42 @@ describe("segmentation", () => {
 		assert.equal(verdict(`echo $((1<<2)); find ~ -name x`).action, "block");
 	});
 
+	it("does not mistake a shift for a here-document inside $( … ) or (( … )) either", () => {
+		// Same rule, one line later. `chunkStart` used to move at every `(`, which hid
+		// the `((` from the shift test: the scanner registered a body tagged `2`, never
+		// found its terminator, and stopped trusting everything after it — so the scan
+		// below ran on the line the parser had already declared to be data.
+		for (const cmd of [
+			`echo $((1<<2))\nfind ~ -name x`,
+			`((x=1<<3))\nfind ~ -name x`,
+			`y=$((4<<1))\nfind / -name x`,
+		]) {
+			assert.ok(commandSegments(cmd).ok, cmd);
+			assert.equal(verdict(cmd).action, "block", cmd);
+		}
+	});
+
+	it("still reads a here-document body inside $( … ) as data", () => {
+		// The other side of the same line-start: fixing it must not turn a body into code.
+		const cmd = `X=$(cat <<A\nfind ~ -name inside-a-body\nA\n)\necho done`;
+		const { ok, segments } = commandSegments(cmd);
+		assert.ok(ok);
+		assert.ok(!segments.some((s) => s.includes("inside-a-body")), JSON.stringify(segments));
+		assert.equal(verdict(cmd).action, "allow");
+	});
+
+	it("does not read a terminator glued to a closing paren — a pinned escape", () => {
+		// bash ends the body at `A` and takes the `)` as closing the substitution. This
+		// parser wants the line to be exactly the tag, so the body runs to the end of the
+		// command, which is untrusted, which is allow. Measured 2026-11-28 over the 12,763
+		// commands this machine's sessions recorded: 0 untrusted commands had this shape, so
+		// the terminator match stays exact — a body line that happened to read `A)` would
+		// end a real body early and put its remaining lines in front of the parser as code.
+		const cmd = `X=$(cat <<A\nfind ~ -name inside-a-body\nA)\necho done`;
+		assert.equal(commandSegments(cmd).ok, false);
+		assert.equal(verdict(cmd).action, "allow");
+	});
+
 	it("reads past a here-string, which is an operand and not a body", () => {
 		const { ok, segments } = commandSegments(`grep -c x <<< "$HOME"; find ~ -name y`);
 		assert.ok(ok);

@@ -119,7 +119,8 @@ export function commandSegments(cmd: string): { ok: boolean; segments: string[] 
 	 * both questions have the same answer here as in `scanShellCommand`, which splits
 	 * only on separators. Using the paren boundary instead would make the two readers
 	 * disagree about the same text — `( echo $((1<<2)); cat <<EOF` — which is the
-	 * drift this file used to carry as its own parser.
+	 * drift this file used to carry as its own parser, and it also ends the shift test on
+	 * the wrong side of `((` — see the paren paths below.
 	 */
 	let chunkStart = 0;
 	/** `<<` operators opened on the current line; bash reads their bodies after it ends. */
@@ -187,26 +188,26 @@ export function commandSegments(cmd: string): { ok: boolean; segments: string[] 
 			continue;
 		}
 
-		// Subshell / command substitution open and close a command.
+		// Subshell / command substitution open and close a command. They do not move
+		// `chunkStart`: a paren is not a line start. Moving it there hid the `((` of
+		// `echo $((1<<2))` from the shift test, which then read as a here-document whose
+		// body never terminated — fail open for every line after it.
 		if (ch === "$" && cmd[i + 1] === "(") {
 			flush();
 			depth++;
 			i += 2;
-			chunkStart = i;
 			continue;
 		}
 		if (ch === "(") {
 			flush();
 			depth++;
 			i++;
-			chunkStart = i;
 			continue;
 		}
 		if (ch === ")" && depth > 0) {
 			flush();
 			depth--;
 			i++;
-			chunkStart = i;
 			continue;
 		}
 
