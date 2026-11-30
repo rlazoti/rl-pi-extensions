@@ -29,7 +29,7 @@ process.env.PI_MEMORY_DIR = BANK;
 
 /* Imported here rather than at the top: these read the bank root at evaluation time. */
 const { dayString } = await import("./calendar.js");
-const { logEvent, logFilePath, summarizeLog } = await import("./usage-log.js");
+const { logEvent, logFilePath, sessionId, summarizeLog } = await import("./usage-log.js");
 const { default: memoryExtension } = await import("./index.js");
 
 /** Mirrors MAX_READ_LINES in index.ts (not exported; the cap is a guard rail). */
@@ -1219,6 +1219,134 @@ describe("a record too big to send (docs/rl-port-plan.md §3.5)", () => {
 		const line = notifications.map((n) => n.message).find((m) => m.startsWith("memory →"));
 		expect(line).toMatch(/wombat-notes\.md [\d.]+ \(not sent: \d+ % of it is past the cap\)/);
 		fs.rmSync(path.join(BANK, WOMBAT), { force: true });
+	});
+});
+
+describe("read and list logging", () => {
+	/*
+	 * Injection, search, writes and gate refusals were all logged; the two tools a
+	 * session reaches for *because* of what injection said — a "memory_read for the
+	 * whole file" pointer, a withheld note, an escape attempt — were not. So "did the
+	 * pointer get followed, and did it get the whole file" had no answer, and the cost
+	 * of a withheld file could only be guessed (measured 2026-11-29: 54 files named
+	 * instead of sent in one month, zero evidence about what happened next).
+	 */
+	const NOTE = "knowledge/otter-index.md";
+
+	const logOf = (type: string) => fs.existsSync(logFilePath())
+		? fs.readFileSync(logFilePath(), "utf8").split("\n").filter((l) => l.trim())
+			.map((l) => JSON.parse(l) as Record<string, any>).filter((e) => e.t === type)
+		: [];
+
+	/** A log of its own, so a count here is a count of these calls only. */
+	const loggedSession = async (config: Record<string, unknown> = { log: true }) => {
+		fs.rmSync(logFilePath(), { force: true });
+		write("config.json", JSON.stringify(config));
+		await freshSession();
+	};
+
+	beforeEach(() => {
+		write(NOTE, "# Otter index (otter, index, sizing)\n\n- One row per otter.\n");
+	});
+
+	afterEach(() => {
+		fs.rmSync(path.join(BANK, NOTE), { force: true });
+		fs.rmSync(path.join(BANK, "config.json"), { force: true });
+		fs.rmSync(logFilePath(), { force: true });
+	});
+
+	it("logs a read by name, with its size and its process", async () => {
+		await loggedSession();
+		const result = await tools.get("memory_read").execute("tc-rl-1", { file: NOTE });
+		expect(result.isError, "the file exists").toBeFalsy();
+
+		const lines = logOf("read");
+		expect(lines).toHaveLength(1);
+		expect(lines[0].f).toBe(NOTE);
+		expect(lines[0].bytes).toBe(Buffer.byteLength(fs.readFileSync(path.join(BANK, NOTE), "utf8")));
+		// Attributable, or it cannot be read beside the inject line that caused it: the
+		// whole point is "this session was shown a pointer and then did this".
+		expect(lines[0].sid).toBe(sessionId());
+		expect(lines[0].partial).toBeUndefined();
+	});
+
+	it("says when the read was not the whole file", async () => {
+		// "Followed the pointer" and "read the note" are different events, and only the
+		// second one ends a hunt. MAX_READ_BYTES is 16 KiB (caps.ts).
+		write(NOTE, `# Otter index (otter)\n\n${"x".repeat(20_000)}\n`);
+		await loggedSession();
+		const result = await tools.get("memory_read").execute("tc-rl-2", { file: NOTE });
+		expect(result.isError).toBeFalsy();
+
+		const [line] = logOf("read");
+		expect(line.partial).toBe(true);
+		expect(line.byteLimited).toBe(true);
+		// The size on disk, not the size of the slice: the gap between the two is the cut.
+		expect(line.bytes).toBeGreaterThan(16 * 1024);
+	});
+
+	it("logs a refused read as a refusal, never as a zero-byte read", async () => {
+		await loggedSession();
+		const outside = await tools.get("memory_read").execute("tc-rl-3", { file: "../../etc/passwd" });
+		expect(outside.isError).toBe(true);
+		const missing = await tools.get("memory_read").execute("tc-rl-4", { file: "knowledge/no-otter-here.md" });
+		expect(missing.isError).toBe(true);
+
+		const lines = logOf("read");
+		expect(lines.map((l) => l.refused)).toEqual(["outside-bank", "not-found"]);
+		// An escape attempt that logged `bytes: 0` would read as an empty file.
+		expect(lines.some((l) => "bytes" in l)).toBe(false);
+	});
+
+	it("logs a list with what it found, including a directory holding nothing", async () => {
+		await loggedSession();
+		write("sandbox-empty/keep.md", "placeholder so the directory exists\n");
+		fs.rmSync(path.join(BANK, "sandbox-empty/keep.md"));
+
+		await tools.get("memory_list").execute("tc-rl-5", { directory: "knowledge" });
+		await tools.get("memory_list").execute("tc-rl-6", { directory: "sandbox-empty" });
+		await tools.get("memory_list").execute("tc-rl-7", { directory: "nowhere-at-all" });
+		await tools.get("memory_list").execute("tc-rl-8", { directory: "../.." });
+
+		const lines = logOf("list");
+		expect(lines.map((l) => [l.d, l.n, l.refused])).toEqual([
+			["knowledge", expect.any(Number), undefined],
+			// "Asked, and nothing is there" is a different answer from "never asked", and
+			// the first is what a hunt looks like in the log.
+			["sandbox-empty", 0, undefined],
+			["nowhere-at-all", undefined, "not-a-directory"],
+			["../..", undefined, "outside-bank"],
+		]);
+		expect(lines[0].n).toBeGreaterThanOrEqual(1);
+		fs.rmdirSync(path.join(BANK, "sandbox-empty"));
+	});
+
+	it("logs the read even with prompt text off, and writes nothing when the log is off", async () => {
+		// A read names a bank file and no prompt, so `logPrompts: false` must not take it
+		// out: the decision trail is what survives when the text does not.
+		await loggedSession({ log: true, logPrompts: false });
+		await tools.get("memory_read").execute("tc-rl-9", { file: NOTE });
+		expect(logOf("read")).toHaveLength(1);
+		expect(JSON.stringify(logOf("read")[0])).not.toContain("prompt");
+
+		await loggedSession({ log: false });
+		const result = await tools.get("memory_read").execute("tc-rl-10", { file: NOTE });
+		expect(result.isError, "logging off does not break the read").toBeFalsy();
+		expect(logOf("read")).toEqual([]);
+	});
+
+	it("counts the new events in /memory log stats", async () => {
+		// The stats line prints whatever types the file holds, so this is the pin that a
+		// reader with a hardcoded list of types never becomes the reason reads go unseen.
+		await loggedSession();
+		await tools.get("memory_read").execute("tc-rl-11", { file: NOTE });
+		await tools.get("memory_list").execute("tc-rl-12", { directory: "knowledge" });
+
+		notifications.length = 0;
+		await commands.get("memory").handler("log stats", ctx);
+		const stats = notifications.map((n) => n.message).join("\n");
+		expect(stats).toMatch(/read 1/);
+		expect(stats).toMatch(/list 1/);
 	});
 });
 

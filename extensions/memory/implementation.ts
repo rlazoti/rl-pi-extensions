@@ -1119,10 +1119,12 @@ export default function (pi: ExtensionAPI) {
 			const filePath = path.resolve(MEMORY_ROOT, params.file);
 			// Safety: stay inside MEMORY_ROOT
 			if (!isInsideBank(filePath)) {
+				logEvent(logCfg, { t: "read", f: params.file, refused: "outside-bank", sid: sessionId() });
 				return toolResult(ERR_OUTSIDE_BANK, { file: params.file }, true);
 			}
 			const content = readIfExists(filePath);
 			if (content === null) {
+				logEvent(logCfg, { t: "read", f: params.file, refused: "not-found", sid: sessionId() });
 				return toolResult(notFound(params.file, filePath), { file: params.file }, true);
 			}
 			const capped = capLines(content, MAX_READ_LINES);
@@ -1130,6 +1132,15 @@ export default function (pi: ExtensionAPI) {
 			const byteLimited = bytes.length > MAX_READ_BYTES;
 			const partial = capped.hiddenLines > 0 || byteLimited;
 			noteServed(params.file, content, partial);
+			logEvent(logCfg, {
+				t: "read",
+				f: params.file,
+				sid: sessionId(),
+				bytes: Buffer.byteLength(content),
+				// A partial read is not the whole file: "the pointer was followed" and "the
+				// note was actually read" are different events, and only the second ends a hunt.
+				...(partial ? { partial: true, hiddenLines: capped.hiddenLines, byteLimited } : {}),
+			});
 			if (partial) {
 				// Trim an incomplete UTF-8 sequence at the boundary rather than introducing
 				// a replacement character into what appears to be the original file.
@@ -1431,12 +1442,19 @@ export default function (pi: ExtensionAPI) {
 			const dir = path.resolve(MEMORY_ROOT, params.directory ?? ".");
 			const directory = params.directory ?? ".";
 			if (!isInsideBank(dir)) {
+				logEvent(logCfg, { t: "list", d: directory, refused: "outside-bank", sid: sessionId() });
 				return toolResult(ERR_OUTSIDE_BANK, { directory }, true);
 			}
 			const listing = listBank(dir, MEMORY_ROOT);
 			if (listing === null) {
+				logEvent(logCfg, { t: "list", d: directory, refused: "not-a-directory", sid: sessionId() });
 				return toolResult(`Directory not found: ${directory}`, { directory }, true);
 			}
+			// Logged before the empty branch: "asked, and the bank holds nothing there" is a
+			// different answer from "never asked", and the first one is what a hunt looks like.
+			logEvent(logCfg, {
+				t: "list", d: directory, n: listing.entries.length, hidden: listing.hidden, sid: sessionId(),
+			});
 			if (listing.entries.length === 0) {
 				return toolResult("(empty)", { directory, entries: [] });
 			}
