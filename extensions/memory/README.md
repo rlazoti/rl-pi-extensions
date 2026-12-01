@@ -451,6 +451,19 @@ Referential follow-ups (including long "what are its goods, bads…" questions) 
 
 The frozen provisional corpus improves from 22/24 required files to 24/24, with 24/26 relevant slots and all 11 no-memory cases correct; the history case still admits two irrelevant records. It is **not** owner-reviewed evidence for a new default. Compare `npm run eval -- --policy balanced` and `npm run replay -- --policy balanced --cuts 3,5,8`. Return to the original selection rule with `/memory config retrieval.mode legacy`.
 
+#### What an answer says when the bank does not answer it
+
+Both settings change `memory_search`'s text only — injection and the order of results are untouched.
+
+```text
+/memory config retrieval.decisionCaveat open    # off (default) | open | report
+/memory config retrieval.toolFloor empty-only   # off (default) | report | empty-only (needs retrieval.mode balanced)
+```
+
+`open` reads the notes it just returned and, when one records the subject as open (`undecided`, `still open`, `awaiting`, `deferred`, `Rodrigo to judge`), quotes that line — so a design note about a thing is not read as a decision about it. Measured 2026-12-01 on a frozen copy of a live bank: it fired on 2 of 2 questions whose true answer was nothing has been decided, with no confirmed false fire, and ranking byte-identical with it on. `report` adds a second claim, that none of the returned notes decides anything; that was wrong on 1 of 4 answered questions, because a note can record a decision as behaviour (the webhook retries) instead of as a decision verb. It stays available for measurement — the durable fix is a heading the rule can read with certainty (`## Open questions`), not a wider regex.
+
+`toolFloor` applies injection's relevance floor to the tool's own answer. `empty-only` speaks only when **every** returned note failed the floor, and cost nothing measured (R@5 0.842 unchanged, 4 results hidden over 52 cases); `report` refuses weak notes one by one and cost 3 of 38 expected notes (R@5 0.763), so it is not the recommended mode. Neither one fixes the decision problem: the floor fired on 0 of 6 no-answer questions, because those notes clear the floor — they are on topic and simply hold no decision.
+
 To load it from this checkout without installing anything:
 
 ```bash
@@ -503,6 +516,7 @@ Where each responsibility lives, since `index.ts` is the wiring and not the impl
 | `sections.ts` | heading lookup and section bodies, one rule for three features |
 | `search.ts` | MiniSearch document identity and reconciliation |
 | `retrieval.ts` | opt-in relevance floor, referential topic continuity |
+| `decisionCaveat.ts` | what an answer may say when the notes are on topic and decide nothing |
 | `scope.ts` | opt-in path eligibility, from `cwd` or a pinned scope name |
 | `revisions.ts` | bounded local recovery history, checksums, restore |
 | `versions.ts` | which content this session was already served (staleness refusal) |

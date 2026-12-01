@@ -6,9 +6,73 @@ export interface RetrievalConfig {
 	minScorePerTerm: number;
 	minRelativeScore: number;
 	topicStickiness: boolean;
+	/**
+	 * Apply the same relevance floor to `memory_search`'s own answer that injection already
+	 * applies. Off by default: the floor was tuned for what gets injected, and a tool answer that
+	 * hides a note is a different promise than a widget that hides one.
+	 */
+	toolFloor: "off" | "report" | "empty-only";
+	/**
+	 * `open` names the line where a returned note records the matter as still open; `report` also
+	 * claims the notes decide nothing when none of them decides. Off by default, and `report` should
+	 * stay that way: measured 2026-12-01, the open-line claim was right on 2 of 2 cases and the
+	 * absence claim wrong on 1 of 4 answered ones. See `decisionCaveat.ts`.
+	 */
+	decisionCaveat: "off" | "open" | "report";
 }
-export const DEFAULT_RETRIEVAL: RetrievalConfig = { mode: "legacy", minScorePerTerm: 5, minRelativeScore: 0.25, topicStickiness: true };
+export const DEFAULT_RETRIEVAL: RetrievalConfig = { mode: "legacy", minScorePerTerm: 5, minRelativeScore: 0.25, topicStickiness: true, toolFloor: "off", decisionCaveat: "off" };
 export interface ContextHit { path: string; title: string; content: string; score: number }
+
+/** What the floor did to one `memory_search` answer. */
+export interface FloorOutcome {
+	/** Paths that stand, in rank order. */
+	kept: string[];
+	dropped: Array<{ path: string; score: number; reason: string }>;
+	/** True when nothing stands — the answer is "the bank does not hold this". */
+	empty: boolean;
+	/** The line added above the results. Null when the floor changed nothing. */
+	note: string | null;
+}
+
+/**
+ * The answer half of the relevance floor.
+ *
+ * A search that returns five weak notes reads as five notes that answer the question, and the
+ * reader — usually an agent — writes the note again or states a decision nobody took. Injection
+ * already refuses these (`relevanceReason`); the tool path did not. Rank one is judged too, which
+ * is the point: a note that shares words with the question is not an answer to it.
+ */
+export function floorSearch<T extends { path: string; score: number }>(
+	results: T[], query: string, config: RetrievalConfig, mode: "drop" | "empty-only" = "drop",
+): FloorOutcome {
+	const terms = new Set(contentTerms(query)).size || 1;
+	const top = results[0]?.score ?? 0;
+	const kept: string[] = [];
+	const dropped: FloorOutcome["dropped"] = [];
+	for (const r of results) {
+		const reason = relevanceReason(r.score, top, terms, config);
+		if (reason) dropped.push({ path: r.path, score: r.score, reason });
+		else kept.push(r.path);
+	}
+	if (dropped.length === 0) return { kept, dropped, empty: false, note: null };
+	if (mode === "empty-only" && kept.length > 0) {
+		// Say nothing unless there is nothing to say: the reader keeps every note, and the floor
+		// only speaks up when the whole list failed. Weaker recall than "drop", and it cannot
+		// quietly remove the note that was the answer.
+		return { kept: results.map((r) => r.path), dropped: [], empty: false, note: null };
+	}
+	if (kept.length === 0) {
+		const floor = Math.round(config.minScorePerTerm * terms);
+		return {
+			kept, dropped, empty: true,
+			note: `Nothing in the bank reaches the relevance floor for "${query}": ${results.length} ${results.length === 1 ? "note" : "notes"} scored under ${floor} for ${terms} content ${terms === 1 ? "word" : "words"}, which means they share words with the question rather than answering it. If the thing was never decided or never written down, that is the answer — say so instead of choosing the least-bad note. Otherwise ask again with a rarer word (a file name, a project, an identifier).`,
+		};
+	}
+	return {
+		kept, dropped, empty: false,
+		note: `Relevance floor left ${kept.length} of ${results.length}; below it: ${dropped.map((d) => `${d.path} (${Math.round(d.score)})`).join(", ")}.`,
+	};
+}
 
 export function relevanceReason(score: number, top: number, terms: number, config: RetrievalConfig): string | null {
 	if (config.mode === "legacy") return null;

@@ -46,7 +46,8 @@ import {
 	LOG_CAP_BYTES, LOG_PROMPT_CHARS, logEvent, logFilePath, logStatus, loadLogConfig, saveLogConfig, sessionId, shortHash, startSession,
 	summarizeLog,
 } from "./usage-log.js";
-import { TopicContext, selectContext } from "./retrieval.js";
+import { TopicContext, selectContext, floorSearch } from "./retrieval.js";
+import { caveatText, decisionCaveat, surfaceCaveat } from "./decisionCaveat.js";
 import { archiveReason, auditCarryForward, knowledgeFit } from "./maintenance.js";
 import { MemoryReviewer } from "./review.js";
 import { describeScope, detectScope, scopeFolders, scopeLabel, scopeReason } from "./scope.js";
@@ -1389,13 +1390,35 @@ export default function (pi: ExtensionAPI) {
 			const limit = params.limit ?? 5;
 			const { results, semantic } = await searchBank(params.query, limit);
 
+			// Five weak notes read as five answers. Injection already refuses them; with
+			// `retrieval.toolFloor` on, so does this answer. Rank one is judged with the rest.
+			const floored = settings.retrieval.toolFloor !== "off" && results.length > 0
+				? floorSearch(results, params.query, settings.retrieval, settings.retrieval.toolFloor === "empty-only" ? "empty-only" : "drop")
+				: null;
+			const visible = floored ? results.filter((r) => floored.kept.includes(r.path)) : results;
+
+			// Does what came back actually answer a question about a decision? Read the top
+			// three notes and say so when they describe the subject without settling it.
+			const decided = settings.retrieval.decisionCaveat !== "off" && visible.length > 0
+				? decisionCaveat(params.query, visible.slice(0, 3).map((r) => ({
+					path: r.path,
+					lines: (readIfExists(path.resolve(MEMORY_ROOT, r.path)) ?? "").split("\n"),
+				})))
+				: null;
+			// The mode decides what may be said: `open` keeps the safe half and drops the absence claim.
+			const caveat = surfaceCaveat(decided, settings.retrieval.decisionCaveat);
+
 			// Asked questions are the other half of the record: they show the vocabulary a
-			// real person used, which is what an alias list is supposed to contain.
+			// real person used, which is what an alias list is supposed to contain. `fl` records
+			// what the floor did, so a later pass can count how often the bank had no answer.
 			logEvent(logCfg, {
 				t: "search",
 				q: logCfg.prompts ? clip(params.query, LOG_PROMPT_CHARS) : "[redacted]",
-				n: results.length,
-				top: results.slice(0, 3).map((r) => ({ f: r.path, s: Math.round(r.score) })),
+				n: visible.length,
+				...(floored ? { fl: floored.empty ? "none" : `${floored.kept.length}/${results.length}` } : {}),
+				...(caveat ? { dc: caveat.kind } : {}),
+				top: (floored?.empty ? floored.dropped.slice(0, 3).map((d) => ({ f: d.path, s: Math.round(d.score) }))
+					: visible.slice(0, 3).map((r) => ({ f: r.path, s: Math.round(r.score) }))),
 				sem: semantic.used ? "used" : semantic.tried ? (semantic.reason ?? "no hits") : "off",
 			});
 
@@ -1409,7 +1432,19 @@ export default function (pi: ExtensionAPI) {
 				return toolResult(why, { query: params.query, results: [], semantic });
 			}
 
-			const formatted = results
+			if (floored?.empty) {
+				// The honest version of a confident-looking list: name the closest notes and say
+				// why none of them answers the question, so the reader can record "not decided"
+				// instead of picking the least-bad note and calling it a decision.
+				return toolResult(
+					`${floored.note}\n\nClosest, and why each is not an answer:\n${floored.dropped
+						.map((d) => `   ${d.path} — score ${Math.round(d.score)}, ${d.reason}`)
+						.join("\n")}`,
+					{ query: params.query, results: [], dropped: floored.dropped, semantic },
+				);
+			}
+
+			const formatted = visible
 				.map((r, i) => [
 					`${i + 1}. **${r.title}** (${r.category}${activeScope.mode !== "off" ? `; ${r.scope}` : ""})`,
 					`   Path: ${r.path} | Score: ${r.via === "semantic" ? `${(r.semanticScore ?? 0).toFixed(2)} (meaning)` : Math.round(r.score)}${archiveReason(r.path, settings.maintenance.historyMaxDays) ? ` | ${archiveReason(r.path, settings.maintenance.historyMaxDays)}` : ""}${r.via ? ` | via: ${r.via}` : ""}`,
@@ -1417,9 +1452,14 @@ export default function (pi: ExtensionAPI) {
 				].join("\n"))
 				.join("\n\n");
 
+			const caveatLine = caveatText(caveat);
 			return toolResult(
-				`Found ${results.length} results for "${params.query}":\n\n${formatted}`,
-				{ query: params.query, results, semantic },
+				`Found ${visible.length} results for "${params.query}":${floored?.note ? `\n\n${floored.note}` : ""}\n\n${formatted}${caveatLine ? `\n\n${caveatLine}` : ""}`,
+				{
+					query: params.query, results: visible, semantic,
+					...(floored ? { dropped: floored.dropped } : {}),
+					...(caveat ? { caveat } : {}),
+				},
 			);
 		},
 	});

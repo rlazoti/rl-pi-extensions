@@ -13,6 +13,8 @@ export const SETTING_SPECS: Spec[] = [
 	{ key: "retrieval.minScorePerTerm", valid: number(0, 1000), hint: "number 0..1000" },
 	{ key: "retrieval.minRelativeScore", valid: number(0, 1), hint: "number 0..1" },
 	{ key: "retrieval.topicStickiness", valid: (v) => typeof v === "boolean", hint: "true | false" },
+	{ key: "retrieval.decisionCaveat", valid: (v) => v === "off" || v === "open" || v === "report", hint: "off | open (name the line that leaves the matter open) | report (also claim nothing decides it, which measures wrong on 1 of 4 answered questions)" },
+	{ key: "retrieval.toolFloor", valid: (v) => v === "off" || v === "report" || v === "empty-only", hint: "off | report | empty-only (apply the relevance floor to memory_search's own answer; empty-only speaks only when every note failed; needs retrieval.mode balanced)" },
 	{ key: "maintenance.historyMaxDays", valid: (v) => number(0, 36500)(v) && Number.isInteger(v), hint: "integer days 0..36500 (0 = all ages)" },
 	{ key: "maintenance.carryForwardWarnDays", valid: (v) => number(1, 36500)(v) && Number.isInteger(v), hint: "integer days 1..36500" },
 	{ key: "maintenance.review", valid: (v) => v === "off" || v === "report", hint: "off | report (local weekly memory review)" },

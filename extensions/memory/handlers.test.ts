@@ -3240,3 +3240,92 @@ describe("the semantic index keeps itself fresh", () => {
 		expect(notifications.at(-1)!.message).toMatch(/semantic search:\s+off \(keywords only\)/);
 	});
 });
+
+describe("the tool's honest answer: relevance floor and decision caveat", () => {
+	let previousConfig: string | null;
+	let call = 0;
+	const search = (params: any) => tools.get("memory_search").execute(`hc-${++call}`, params);
+	const PLUM_NOTE = [
+		"# Reader panel colour (plum block, reader panel, widget)",
+		"",
+		"The plum block paints the active pane in the reader panel and the widget frame.",
+		"- Rodrigo to judge whether the plum block reads clearly against the widget border.",
+	].join("\n");
+
+	beforeEach(() => {
+		previousConfig = fs.existsSync(path.join(BANK, "config.json")) ? read("config.json") : null;
+		write("knowledge/reader-panel-colour.md", PLUM_NOTE);
+	});
+	afterEach(async () => {
+		if (previousConfig === null) fs.rmSync(path.join(BANK, "config.json"), { force: true });
+		else write("config.json", previousConfig);
+		fs.rmSync(path.join(BANK, "knowledge/orchid-kerning.md"), { force: true });
+		await freshSession();
+	});
+
+	it("says nothing about either while both settings are off", async () => {
+		fs.rmSync(path.join(BANK, "config.json"), { force: true });
+		await freshSession();
+		const result = await search({ query: "plum block reader panel widget" });
+		expect(result.content[0].text).toContain("reader-panel-colour.md");
+		expect(result.content[0].text).not.toContain("Below the floor");
+		expect(result.content[0].text).not.toContain("Note:");
+		expect(result.details.caveat).toBeUndefined();
+	});
+
+	it("answers that nothing reaches the floor when every hit is a word-match", async () => {
+		write("config.json", JSON.stringify({
+			retrieval: { mode: "balanced", minScorePerTerm: 400, minRelativeScore: 0, toolFloor: "report", decisionCaveat: "report" },
+		}));
+		await freshSession();
+		await search({ query: "plum block reader panel widget colour paints" });
+		const weak = await search({ query: "plum block reader panel widget" });
+		expect(weak.content[0].text).toContain("reaches the relevance floor");
+		expect(weak.content[0].text).toContain("share words with the question rather than answering it");
+		expect(weak.content[0].text).toContain("never written down, that is the answer");
+		expect(weak.content[0].text).toContain("Closest, and why each is not an answer");
+		expect(weak.details.dropped.length).toBeGreaterThan(0);
+		expect(weak.details.results).toEqual([]);
+		// The honest empty and the caveat do not stack: there is no list left to comment on.
+		expect(weak.content[0].text).not.toContain("Note:");
+	});
+
+	it("names the line that records the matter as open", async () => {
+		write("config.json", JSON.stringify({ retrieval: { mode: "balanced", decisionCaveat: "open" } }));
+		await freshSession();
+		const result = await search({ query: "what did we decide about the plum block colour in the reader panel" });
+		expect(result.content[0].text).toContain("reader-panel-colour.md");
+		expect(result.content[0].text).toContain("open rather than decided");
+		expect(result.details.caveat.kind).toBe("open");
+		expect(result.details.caveat.line).toContain("Rodrigo to judge");
+	});
+
+	it("keeps the absence claim out of the answer in open mode", async () => {
+		// This note describes the subject and decides nothing about it — the shape where the absence
+		// claim is tempting and, measured, wrong often enough not to ship.
+		write("knowledge/orchid-kerning.md", "# Orchid kerning pass (orchid, kerning, caption)\n\nCaptions use optical kerning for the orchid glyph.\n");
+		write("config.json", JSON.stringify({ retrieval: { mode: "balanced", decisionCaveat: "open" } }));
+		await freshSession();
+		const result = await search({ query: "what did we decide about orchid kerning for the caption glyph" });
+		expect(result.content[0].text).toContain("orchid-kerning.md");
+		expect(result.content[0].text).not.toContain("Note:");
+		expect(result.details.caveat).toBeUndefined();
+	});
+
+	it("claims the notes decide nothing only in report mode", async () => {
+		write("knowledge/orchid-kerning.md", "# Orchid kerning pass (orchid, kerning, caption)\n\nCaptions use optical kerning for the orchid glyph.\n");
+		write("config.json", JSON.stringify({ retrieval: { mode: "balanced", decisionCaveat: "report" } }));
+		await freshSession();
+		const result = await search({ query: "what did we decide about orchid kerning for the caption glyph" });
+		expect(result.content[0].text).toContain("records a decision about what you asked");
+		expect(result.details.caveat.kind).toBe("no-decision");
+	});
+
+	it("keeps its caveat off the answer when the setting is off", async () => {
+		fs.rmSync(path.join(BANK, "config.json"), { force: true });
+		await freshSession();
+		const result = await search({ query: "what did we decide about the plum block colour in the reader panel" });
+		expect(result.content[0].text).toContain("reader-panel-colour.md");
+		expect(result.content[0].text).not.toContain("Note:");
+	});
+});
