@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **memory:** A prompt with no content word injects no knowledge note. `okay! so what's next?` pulled
+  `knowledge/emacs-terminal-parity.md` into a session about memory retrieval, and no setting could have stopped it. The
+  note won on the only terms the prompt offered — "next" is a key name inside it, and `what's` had split into `what`
+  + `s` — and both floors were blind to that shape: with one slot `minRelativeScore` compares a note with itself, so
+  it always reads 100 % of the top score, while `minScorePerTerm` charges nothing per term for stopword debris, so
+  clearing a note at 74 needed a per-term floor of 20 — a rule tuned to one note's score rather than to the prompt's
+  shape. Now acknowledgement and follow-up words (`ok`, `okay`, `next`, `continue`, `done`, `so`, …) are query
+  stopword terms, a surviving term must exceed one character, and `relevanceReason` answers `no content word to match`
+  for rank one when the prompt offers nothing to be about. `retrieval.mode = legacy` is untouched. Measured on a copy
+  of the live bank at the settings in use: that prompt 1 note and 3,839 characters → 0 notes and 4,090 fewer injected
+  characters, while a question whose answer exists only in a note kept all three notes and a question naming another
+  project kept both of its project notes. The frozen retrieval evaluation (the memory package's `eval`) is unchanged in both policies
+  (22/24 recall `legacy`, 24/24 `balanced`), and each half of the rule was confirmed red with that half deleted.
+
 - **powerline-footer:** The Git branch is on the top bar at 110 columns. The bar stopped filling at the first segment that did not fit and sent everything behind it to the row below, so one ~55-column path segment cost the branch its place with 44 columns of the row still empty — which is how the component came to look as if it never showed the branch at all. Both rows now pack in the preset's own order and skip only what does not fit, so a narrower segment behind a wide one still takes the free columns, and the only segment left unshown is one that fits neither row. Measured on this machine's `nerd` preset with a dirty tree: the branch is on the top bar at 70, 90, 110, 160 and 200 columns, where at ≤110 it sat on the secondary row. Three tests, each confirmed red against the old latching rule.
 
 - **emacs-feedback:** An inbox is no longer pre-created at session start. Registration wrote an empty `inbox/<session-id>.jsonl` before Emacs had sent anything, and the file was only removed by a clean `session_shutdown`, so every Pi session — including every `pi -c`, subagent, and non-interactive run — added two files that nothing ever read, and killed sessions never removed them. The Emacs client already creates its own inbox when it sends (and had a comment describing the Pi side as read-only), so the pre-create bought nothing: a queue of 445 inboxes held 0 feedback notes. Pi still writes the descriptor at start — Emacs needs it to find the session, which is what fixed a real bug — and creates the inbox now only on the three paths that empty or remove it: address, clear, and a hand-edited file arriving between reads.
