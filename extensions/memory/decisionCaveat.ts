@@ -2,22 +2,26 @@
  * The honest answer to "what did we decide about X" when the bank has notes about X and no
  * decision about X.
  *
- * Measured 2026-12-01: a relevance floor cannot do this. The six hand-checked questions whose answer
- * is "nothing was decided" returned notes that clear the floor comfortably — the notes are about the
- * subject, they simply record the design, the mechanics, or the fact that the question is still
- * open. What is missing is not relevance but a statement about the *content*: nothing here decides
- * it, or here is where it is recorded as open.
+ * What a relevance floor cannot do: a question about what was decided returns notes about the subject
+ * that clear any relevance floor comfortably, because they *are* about the subject — they simply record
+ * the design, the mechanics, or the fact that the question is still open. What is missing is not
+ * relevance but a statement about the *content*: nothing here decides it, or here is it recorded open.
+ * Verified 2026-12-01 against the live bank: `knowledge/memory-retrieval-policy.md` records the retrieval
+ * mode as state ("has run `retrieval.mode: 'balanced'` since 2026-…"), which no amount of scoring reads
+ * as a decision.
  *
  * So this file holds a narrow text rule over the notes already being returned. It is deliberately
  * conservative in one direction: it only speaks about what the returned text says, and it is silent
- * whenever it is not sure. The measured false-fire rate on questions that do have a recorded decision
- * is what decides whether this ships.
+ * whenever it is not sure. That conservatism has a cost the measurement shows: the same `about()` gate
+ * that keeps the rule quiet also hides the terse decision lines it should be finding, so it under-reports
+ * decisions rather than over-claiming them.
  *
  * Modes (`retrieval.decisionCaveat`): `off` (default), `open` (name the line that leaves the matter
- * open), `report` (also claim that nothing decides it). Both halves are unmeasured on a real bank: the
- * run first cited as their evidence quoted a log format this extension does not write and note names
- * that are not in the bank, so it was withdrawn on 2026-12-01 and `off` stayed the default. Enable it
- * on a measurement, not on this comment.
+ * open), `report` (also claim that nothing decides it). The run first cited as their evidence quoted a log
+ * format this extension does not write and note names that are not in the bank, so it was withdrawn on
+ * 2026-12-01; the re-measurement over the real log and the real bank is in the handoff's
+ * `evidence/caveat-recheck.md`, and its score is why `off` is still the default. Enable a half on a
+ * measurement you can regenerate, not on this comment.
  */
 import { contentTerms } from "./search.js";
 
@@ -30,9 +34,9 @@ export const DECISION_RECORDED = /\b(decided|decision:|decided on|we (?:chose|pi
 /** A line that says the matter is not settled: open, deferred, waiting for the owner. */
 export const OPEN_RECORDED = /\b(undecided|not (?:yet )?decided|no decision|still open|open question|open by choice|to (?:decide|judge|pick|choose|confirm)|awaiting|needs? (?:a )?decision|rodrigo(?:'s)? (?:to|will|owns|decides|decided|judges|judged|picks)|owner (?:to|decides)|deferred|defers?|parked|back.?burner|out of scope|for now|tbd|to be decided|option [ab12])\b/i;
 
-/** A heading that says this note is the decision record. Measured 2026-12-01: the bank records
- * calls as state ("has run `balanced` since 2026-11-29") rather than as verbs, so without the
- * heading the rule reads a decision note as silent and retracts a real decision. */
+/** A heading that says this note is the decision record. Without it the rule reads a note that records
+ * its calls as state rather than as verbs — `memory-retrieval-policy.md` above — as silent, and retracts
+ * a real decision. Design reading, not a measured rate: see the file header for what was measured. */
 export const DECISION_TITLE = /\b(decisions?|decided|choices?|conclusions?|verdict|rulings?|policy)\b/i;
 
 export interface CaveatDoc { path: string; lines: string[] }
@@ -88,12 +92,15 @@ export function decisionCaveat(query: string, docs: CaveatDoc[]): Caveat {
 export type CaveatMode = "off" | "open" | "report";
 
 /**
- * Which judgement the setting lets be spoken. Measured 2026-12-01: naming the line that records the
- * matter as open fired on 2 of 2 genuine no-answer questions with no confirmed false fire, while the
- * absence claim ("no note here records a decision") retracted a decision that *is* written down on 1
- * of 4 answered questions — `gravel-checkout.md` records its call as behaviour, not as a decision
- * verb. So `open` is the mode that can be turned on today; the absence claim waits for a heading
- * convention the rule can read with certainty, and stays behind `report` for measurement.
+ * Which judgement the setting lets be spoken. Measured 2026-12-01 over the 202 logged searches that have
+ * a recorded result list: only 7 (3%) are decision-shaped at all, so that is the ceiling on this feature.
+ * Within those 7, `open` spoke once and the line it quoted was an adjacent open item in a `history/daily/`
+ * archive rather than the asked subject (0 clean wins, 0 wrong "nothing yet"), and the absence claim spoke
+ * three times and was **false twice** — the returned notes did record their calls, in terse lines that do
+ * not repeat the question's words, which `about()` needs to see them. So neither half earns turning on, and
+ * `off` is the default the bank ships with; `report` remains the mode for measuring the absence claim, not
+ * for answering. Evidence and the regeneration command:
+ * `~/.pi/handoffs/2026-12-01-rl-pi-extensions-memory-kind-search/evidence/caveat-recheck.md`.
  */
 export function surfaceCaveat(caveat: Caveat, mode: CaveatMode): Caveat {
 	if (mode === "off" || !caveat) return null;

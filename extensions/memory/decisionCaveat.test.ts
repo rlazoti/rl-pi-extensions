@@ -15,13 +15,14 @@ describe("what each caveat mode is allowed to say", () => {
 		expect(surfaceCaveat(absent, "off")).toBeNull();
 		expect(surfaceCaveat(null, "report")).toBeNull();
 	});
-	it("keeps the measured-safe half in open mode", () => {
+	it("keeps the quieter half in open mode", () => {
 		expect(surfaceCaveat(open, "open")).toEqual(open);
-		// The absence claim retracted a written-down decision on 1 of 4 answered questions, so the
-		// mode that can be turned on today never speaks it.
+		// Measured 2026-12-01 over the logged searches: the absence claim fired 3 times and was wrong
+		// twice, because the decision sat in a line that does not repeat the question's words. So the
+		// mode that could be turned on never speaks it.
 		expect(surfaceCaveat(absent, "open")).toBeNull();
 	});
-	it("keeps both halves behind report, where they were measured", () => {
+	it("keeps both halves behind report, where only a measurement turns them on", () => {
 		expect(surfaceCaveat(open, "report")).toEqual(open);
 		expect(surfaceCaveat(absent, "report")).toEqual(absent);
 	});

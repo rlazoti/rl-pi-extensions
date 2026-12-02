@@ -14,9 +14,10 @@ export interface RetrievalConfig {
 	toolFloor: "off" | "report" | "empty-only";
 	/**
 	 * `open` names the line where a returned note records the matter as still open; `report` also
-	 * claims the notes decide nothing when none of them decides. Off by default, and `report` should
-	 * stay that way: measured 2026-12-01, the open-line claim was right on 2 of 2 cases and the
-	 * absence claim wrong on 1 of 4 answered ones. See `decisionCaveat.ts`.
+	 * claims the notes decide nothing when none of them decides. Off by default, and it stays that way:
+	 * measured 2026-12-01 over 202 logged searches, 7 are decision-shaped at all, and inside those the
+	 * open-line claim spoke once on an adjacent subject while the absence claim was wrong in 2 of its 3
+	 * firings. See `decisionCaveat.ts` and the handoff's `evidence/caveat-recheck.md`.
 	 */
 	decisionCaveat: "off" | "open" | "report";
 }
