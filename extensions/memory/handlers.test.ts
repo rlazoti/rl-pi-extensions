@@ -1653,6 +1653,46 @@ describe("usage log", () => {
 		expect(inject.out.some((o: any) => o.why.includes("top")), JSON.stringify(inject.out)).toBe(true);
 	});
 
+	it("names the directory the prompt ran in, on both records", async () => {
+		// The injected noise is only actionable when a row says where the prompt started. A note from
+		// another project inside a project session is something `scope.mode` can exclude; the same note in
+		// a session started from `$HOME` is something scope would only hide. `sid` cannot tell them apart:
+		// sessionId() is a per-load uuid with no counterpart in Pi's session store, which is what the
+		// 490-event log showed when the bleed was first measured (16 % of prompts, 6 % of notes).
+		write("config.json", JSON.stringify({ log: true }));
+		const at = { ...ctx, cwd: "/fake/Projects/widgetkit" };
+		await emit("session_start", { type: "session_start", reason: "new" }, at);
+		await emit("before_agent_start", userEvent("how large should a widget be in pixels"), at);
+
+		const ev = events();
+		expect(ev[0].t, "the session header is where a later row is joined").toBe("session");
+		expect(ev[0].cwd).toBe("/fake/Projects/widgetkit");
+		const inject = ev.find((e) => e.t === "inject");
+		expect(inject.cwd, "a row that cannot say where the prompt ran cannot be attributed").toBe("/fake/Projects/widgetkit");
+	});
+
+	it("keeps the directory when the prompt text is redacted", async () => {
+		// The setting hides what the user typed, not where the work happened — and the attribution is the
+		// half a privacy-conscious bank still needs.
+		write("config.json", JSON.stringify({ log: true, logPrompts: false }));
+		const at = { ...ctx, cwd: "/fake/Projects/redacted-case" };
+		await emit("session_start", { type: "session_start", reason: "new" }, at);
+		await emit("before_agent_start", userEvent("how large should a widget be in pixels"), at);
+		const inject = events().find((e) => e.t === "inject");
+		expect(inject.p).toBe("[redacted]");
+		expect(inject.cwd).toBe("/fake/Projects/redacted-case");
+	});
+
+	it("falls back to the process directory when the host names none", async () => {
+		// A host that supplies no cwd must not silently drop the field: an absent cwd would read as a
+		// session nobody can place, which is the number the scope decision is made from.
+		write("config.json", JSON.stringify({ log: true }));
+		await freshSession();
+		await emit("before_agent_start", userEvent("how large should a widget be in pixels"));
+		const inject = events().find((e) => e.t === "inject");
+		expect(inject.cwd).toBe(process.cwd());
+	});
+
 	it("keeps prompt text out when asked to, and keeps the decisions", async () => {
 		write("config.json", JSON.stringify({ log: true, logPrompts: false }));
 		await freshSession();
@@ -2085,6 +2125,20 @@ describe("/memory doctor", () => {
 			expect(text.match(/look like one topic/g)?.length).toBe(3); // four files, six pairs
 			expect(text).toContain("and 3 more possible topic overlaps");
 		});
+	});
+
+	it("counts scoped notes in the status line, not only flat ones", async () => {
+		// `knowledge/<scope>/x.md` is indexed, searched and injected like any other note, so a count that
+		// reads only the flat directory tells the owner their bank shrank the day a note moved.
+		const reported = () => {
+			notifications.length = 0;
+			commands.get("memory").handler("", ctx);
+			return Number(notifications.map((n) => n.message).join("\n").match(/knowledge files:\s+(\d+)/)?.[1]);
+		};
+		const before = reported();
+		write("knowledge/widgetkit/scoped-sizing.md", "# Scoped sizing\n\nOnly this project.\n");
+		write("knowledge/flat-sizing-extra.md", "# Flat sizing\n\nAny project.\n");
+		expect(reported(), "a note under knowledge/<scope>/ is a knowledge file too").toBe(before + 2);
 	});
 
 	it("leaves /memory itself free of health reporting", async () => {

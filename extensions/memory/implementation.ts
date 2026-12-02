@@ -172,6 +172,16 @@ let activeScope = detectScope(settings.scope, process.cwd());
 const SCOPE_PATHS = path.join(MEMORY_ROOT, ".scope-paths.json");
 let scopeDrift: string | null = null;
 
+/**
+ * The directory the host is working in, for the log. Without it the two shapes of injected noise are
+ * indistinguishable: a note from another project that project scope could exclude, and a session started
+ * in `$HOME` or `/tmp` where scope would simply hide every scoped folder instead. Measured on this bank's
+ * log (490 inject events), 16 % of prompts carried notes from two or more projects and 6 % of injected
+ * notes belonged to a project other than the prompt's first — that split is what the cwd attributes.
+ * `sid` cannot carry it: `sessionId()` is a per-load uuid with no counterpart in Pi's session store.
+ */
+const hostCwd = (ctx: { cwd?: string }): string => clip(ctx.cwd ?? process.cwd(), 300);
+
 /** Refresh the scope and, when a known name shows up from another directory, keep the notice until it
  *  has been shown. Cleared at `session_start`, so one relocation is reported once, not per prompt. */
 function syncScope(cwd: string): void {
@@ -809,6 +819,7 @@ export default function (pi: ExtensionAPI) {
 		logEvent(logCfg, {
 			t: "session",
 			sid: sessionId(),
+			cwd: hostCwd(ctx),
 			docs: count,
 			cfg: config,
 			caps: {
@@ -1070,6 +1081,7 @@ export default function (pi: ExtensionAPI) {
 			logEvent(logCfg, {
 				t: "inject",
 				sid: sessionId(),
+				cwd: hostCwd(ctx),
 				p: logCfg.prompts ? clip(prompt, LOG_PROMPT_CHARS) : "[redacted]",
 				qt: new Set(contentTerms(query)).size,
 				mode: settings.retrieval.mode,
@@ -1825,10 +1837,13 @@ export default function (pi: ExtensionAPI) {
 			lines.push(`activeProjects.md: ${activeProjects ? `${activeProjects.split("\n").length} lines` : "missing"}`);
 			lines.push(`dailyContext.md:   ${dailyContext ? `${dailyContext.split("\n").length} lines` : "missing"}`);
 
-			// Count knowledge files (all .md in knowledge/)
+			// Count knowledge files the way the index sees them — recursively, dot-directories skipped.
+			// A flat `readdirSync` here reported 84 while `/memory list` and search saw 90 the moment a
+			// note landed in `knowledge/<scope>/`, and a status line that under-counts is how a scoped
+			// bank looks broken when nothing is wrong.
 			let knowledgeCount = 0;
 			try {
-				knowledgeCount = fs.readdirSync(KNOWLEDGE_DIR).filter(isMarkdownPath).length;
+				knowledgeCount = scanMarkdownFiles(KNOWLEDGE_DIR, MEMORY_ROOT).length;
 			} catch {}
 			lines.push(`knowledge files:   ${knowledgeCount}`);
 
