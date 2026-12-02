@@ -61,7 +61,12 @@ export const QUERY_STOPWORDS = new Set(
 	"down each either every few for from got had has have having he her here hers him his how i if in into is it " +
 	"its let made many me more most no not now of off on once or other our ours out over per rather since some " +
 	"such than that the their them then there these they this through to too us very was we were what when where " +
-	"which while who whom why will with would you your theirs whether").split(" "),
+	"which while who whom why will with would you your theirs whether " +
+	// A bare follow-up must be left with no content term, because any surviving term is one a note can
+	// match: "okay" and "next" sent an Emacs key-chord note into a prompt about memory retrieval, at a
+	// score no floor could drop without also dropping the note that answered the real question.
+	"ok okay yeah nope hmm nah sure thanks thx cool nice continue proceed done ready next so " +
+	"anyone anything anybody something someone somewhere nothing nowhere everything").split(" "),
 );
 
 
@@ -80,7 +85,9 @@ export function contentTerms(query: string): string[] {
 		.normalize("NFD")
 		.replace(/\p{Diacritic}/gu, "")
 		.split(/[^\p{L}\p{N}_]+/u)
-		.filter((t) => t.length > 0 && !QUERY_STOPWORDS.has(t));
+		// A single surviving letter is tokenisation debris, not a subject: "what's" splits into "what"
+		// and "s", and a lone "s" was enough to make an acknowledgement prompt look like a question.
+		.filter((t) => t.length > 1 && !QUERY_STOPWORDS.has(t));
 }
 
 /** Determine category from relative path */

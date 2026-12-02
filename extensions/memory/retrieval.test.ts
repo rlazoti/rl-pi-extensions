@@ -12,6 +12,12 @@ describe("explicit relevance policy", () => {
 		expect(relevanceReason(24, 100, 1, balanced)).toContain("relative");
 		expect(relevanceReason(25, 100, 1, balanced)).toBeNull();
 		expect(relevanceReason(0, 100, 20, DEFAULT_RETRIEVAL)).toBeNull();
+		// A prompt with no content word ("okay! so what's next?") has nothing a note can be about.
+		// Measured live 2026-12-03: the acknowledgement words alone pulled an Emacs key-chord note into
+		// a session about memory, and the relative floor could not drop it — with one slot, a note is
+		// 100 % of the top score. Legacy keeps its old behaviour: no floor speaks in that mode.
+		expect(relevanceReason(74, 74, 0, balanced)).toContain("no content word");
+		expect(relevanceReason(74, 74, 0, DEFAULT_RETRIEVAL)).toBeNull();
 	});
 	it("inherits a referential query, not an arbitrary short query, and clears it", () => {
 		const index = { search: () => [], documentCount: 20 } as unknown as MemoryIndex;

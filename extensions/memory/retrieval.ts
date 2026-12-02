@@ -77,8 +77,14 @@ export function floorSearch<T extends { path: string; score: number }>(
 
 export function relevanceReason(score: number, top: number, terms: number, config: RetrievalConfig): string | null {
 	if (config.mode === "legacy") return null;
-	if (score <= 0 || score < config.minScorePerTerm * Math.max(1, terms)) return "under per-content-term relevance floor";
-	if (score < config.minRelativeScore * top) return "under relative relevance floor";
+	// Rank one alone is a claim only when the question carried a content word. With none — "okay! so
+	// what's next?" — a note can win on an acknowledgement word, and minRelativeScore compares a note
+	// with itself, so every floor above still admits it. Content terms are the same set the floor charge
+	// uses, and the caller already charged `minScorePerTerm` per term: a zero-term query is charged
+	// nothing there, which is exactly why a rank-one-only rule has to catch it here.
+	if (score <= 0) return "under per-content-term relevance floor";
+	if (terms === 0) return "no content word to match";
+	if (score < config.minScorePerTerm * Math.max(1, terms)) return "under per-content-term relevance floor";	if (score < config.minRelativeScore * top) return "under relative relevance floor";
 	return null;
 }
 

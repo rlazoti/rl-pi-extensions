@@ -9,11 +9,13 @@ import {
 	extractSnippet,
 	walkMarkdownFiles,
 	admitsToContext,
+	contentTerms,
 	topEligibleScore,
 	withheldShare,
 	MAX_WITHHELD_SHARE,
 	MemoryIndex,
 } from "./search.js";
+import { DEFAULT_RETRIEVAL, relevanceReason } from "./retrieval.js";
 
 // ── extractTitle ─────────────────────────────────────────────────
 
@@ -646,5 +648,44 @@ describe("fuzzy and prefix limits", () => {
 		// The bug this guards: "i am stuck" prefix-matching "inventory" and pulling
 		// an unrelated knowledge file into the prompt.
 		expect(paths("i am out")).not.toContain("knowledge/inventory.md");
+	});
+});
+
+describe("a follow-up with nothing in it", () => {
+	// Measured live on 2026-12-03: "okay! so what's next?" pulled knowledge/emacs-terminal-parity.md
+	// into a session about memory retrieval. The only terms the prompt offered were "okay" and "next",
+	// and the Emacs note carried both — "next" inside a key name. No floor removed it: at one slot
+	// minRelativeScore compares a note with itself.
+	let tmpDir: string, idx: MemoryIndex;
+	const write = (name: string, body: string) => fs.writeFileSync(path.join(tmpDir, "knowledge", name), body);
+	beforeEach(() => {
+		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "memory-followup-"));
+		fs.mkdirSync(path.join(tmpDir, "knowledge"), { recursive: true });
+		write("emacs-keys.md", "C-S-s is undecodable; next key chord names, deadgrep and tmux parity.");
+		write("retrieval-floor.md", "The retrieval floor rejects notes that share words instead of answering.");
+		idx = new MemoryIndex(tmpDir);
+		idx.build();
+	});
+	afterEach(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+	const BALANCED = { ...DEFAULT_RETRIEVAL, mode: "balanced" as const };
+
+	it("offers no term to match on", () => {
+		expect(contentTerms("okay! so what's next?")).toEqual([]);
+	});
+
+	it("leaves the follow-up with no note, once the context policy judges rank one", () => {
+		// The index still answers a term-only query — `memory_search` must be able to say what it
+		// matched — but the floor applied to a prompt cannot pass a note on an acknowledgement word.
+		const candidates = idx.searchForContext("okay! so what's next?", 3);
+		const kept = candidates.filter((h) => !relevanceReason(h.score, candidates[0]?.score ?? 0, contentTerms("okay! so what's next?").length, BALANCED));
+		expect(candidates.length).toBeGreaterThan(0);
+		expect(kept.map((h) => h.path)).not.toContain("knowledge/emacs-keys.md");
+	});
+
+	it("still answers a question that names a subject", () => {
+		const candidates = idx.searchForContext("what is the retrieval floor", 3);
+		const kept = candidates.filter((h) => !relevanceReason(h.score, candidates[0]?.score ?? 0, contentTerms("what is the retrieval floor").length, BALANCED));
+		expect(kept.map((h) => h.path)).toContain("knowledge/retrieval-floor.md");
 	});
 });

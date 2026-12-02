@@ -244,6 +244,17 @@ There is no relevance floor **by default** (`retrieval.mode = legacy`). A knowle
 
 The function-word list is closed-class on purpose, and a test holds the line from the other side: `"file"` and `"change"` still match, because a list that grows by adding nouns becomes a relevance floor nobody can see. Rewriting alias lists to rarer words was measured too and changed nothing (15 files in, same recall) — the writing advice above is about collisions, not about noise.
 
+**Acknowledgement words joined that list on 2026-12-03, and rank one is now refused when the prompt has no content word.** A live turn — "okay! so what's next?", asked in a session about memory retrieval — pulled `knowledge/emacs-terminal-parity.md` into the prompt. The note won on the only two terms the prompt offered: "next" appears in it as a key name. No floor could remove that note. At one slot, `minRelativeScore` compares a note with itself, so the note is always 100 % of the top score, and `minScorePerTerm` charges nothing per term when the terms are stopword debris, so raising the per-term floor to 20 was needed to drop one note scoring 74 — while the note that answered a real question scored 357 and survived untouched. Measured on a copy of the live bank (`balanced`, `minScorePerTerm 5`, the settings in use):
+
+| Prompt | Before | After |
+|---|---|---|
+| `okay! so what's next?` | 1 note, 3,839 chars — the Emacs note | 0 notes, 4,090 fewer injected chars |
+| A question whose answer exists only in a note | 3 notes, 13,217 chars | unchanged |
+| A question naming another project | 2 notes, 4,420 chars | unchanged |
+| Gibberish, and `and then?` | 0 notes | 0 notes |
+
+Two changes, both narrow: `ok/okay/next/continue/done/...` are stopword terms, and a surviving term must be longer than one character ("what's" split into `what` + `s`, and a lone `s` was enough to make an acknowledgement look like a question). `relevanceReason` returns `"no content word to match"` only under an explicit mode; `legacy` is untouched, so a default bank behaves as before. Frozen `npm run eval` is unchanged in both policies: 22/24 recall on `legacy` and 24/24 on `balanced`, and the two follow-up fixture cases inherit through `TopicContext` rather than through a note winning on "next".
+
 Fuzzy matching was measured rather than tuned by feel: no tightening of it removed a wrong file from the top three on realistic prompts, while turning it off lost the right file to typos. If injection ever seems noisy, the suspicion usually lands on the wrong knob — it is more often that three files are injected and the second and third are filler, which `/memory debug on` will show you.
 
 Cross-process staleness is reconciled before search/injection, not deferred to a new session. The two-process `index` race probe now requires `search=true list=true`; same-count edits, same-mtime changes, renames and deletions have regression tests. `/memory refresh` remains a forced full rebuild and recovery command. Index freshness does **not** bless a search snippet or an unrelated harness read as a full-file write base; stale-write protection remains separate.
