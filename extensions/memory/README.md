@@ -409,6 +409,12 @@ all, and `cwd` on the inject row is what made that measurable.
 use separate `PI_MEMORY_DIR` banks. Generic-word noise inside the eligible set is the other problem, and the relevance
 policy is what addresses it (`docs/project-scope-design.md` holds the measurements and the design history).
 
+**Whether the session log should be searchable at all** was measured rather than assumed: 12 labelled questions over
+4,144 of Rodrigo's own turns, in three arms (notes only, notes plus one citation, agent with a lookup command). Three
+questions had no answer in the bank and the log answered them; four the bank already held needed no lookup; and one
+fixed-context arm repeated a labeller's error while the searching arm both corrected one case and invented an absence in
+another (`docs/source-lookup-pilot.md`).
+
 #### Write gates on `core/dailyContext.md`
 
 `memory_append` and `memory_update` refuse a write to `core/dailyContext.md` that breaks one of two limits. Every other file is never gated.
