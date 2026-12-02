@@ -174,8 +174,8 @@ One JSON object per line, in `<bank>/logs/usage-YYYY-MM.jsonl`:
 
 | `t` | What it records |
 | --- | --- |
-| `session` | One header per session: document count, injection settings, the caps in force. A later line can be replayed against a fixture bank without guessing how the session was configured |
-| `inject` | The prompt (clipped to 300 characters), the core files that rode along, what the search put in with its scores, and up to six candidates it left out **with the reason each was left out** — including any file the ranking chose and the size rule then withheld, which is listed as left out and never as sent. Plus what the cost question needs: `cc` and `ch`, the size and hash of the core part of the block; `sid`, which process wrote the line; and `wc`/`wch`, the files withheld whole and their characters |
+| `session` | One header per session: document count, injection settings, the caps in force, and `cwd`, the directory Pi was started in. A later line can be replayed against a fixture bank without guessing how the session was configured |
+| `inject` | The prompt (clipped to 300 characters), the core files that rode along, what the search put in with its scores, and up to six candidates it left out **with the reason each was left out** — including any file the ranking chose and the size rule then withheld, which is listed as left out and never as sent. Plus what the cost question needs: `cc` and `ch`, the size and hash of the core part of the block; `sid`, which process wrote the line, and `cwd`, the directory that prompt ran in (the scope question is unanswerable without it); and `wc`/`wch`, the files withheld whole and their characters |
 | `search` | Every `memory_search` query, the hit count, and the top three paths — the vocabulary a real person used, which is what an alias list is meant to contain |
 | `write` | A file written, or a write **refused** because its base moved. Counting refusals is how "nobody hits that" becomes a number |
 | `read` | A `memory_read`: the file, its size on disk, its `sid`, and `partial`/`hiddenLines`/`byteLimited` when the read stopped short of the whole file. A refusal is logged as a refusal (`outside-bank`, `not-found`) and never as a zero-byte read, so an escape attempt cannot be counted as an empty file. This is what makes "was the pointer opened, and did it get the whole note" a log question — before it, a withheld file could be counted but not priced (54 files were named instead of sent in November 2026, with no evidence about what any session did next) |
@@ -371,6 +371,22 @@ basename the scope is detected from, case-sensitively (`PencilSprig`, not `penci
 orphans the folder — `doctor` reports the orphan), and a dot-named project directory (`~/.emacs.d`) cannot host a
 scope folder at all, because dot-directories are what the index skips — a note under `knowledge/.emacs.d/` leaves
 **search** as well as injection, which is how `.retired/` stays invisible.
+
+**Folders can exist before the mode does, so the move and the enable are separate steps.** With `scope.mode: off`,
+`scopeReason` returns null for every path and the index walks non-dot subdirectories (`scanMarkdownFiles`, depth 5),
+so a note under `knowledge/<scope>/` still injects and still searches exactly as it did flat. Measured 2026-12-01 on
+a live bank by moving six notes and re-running ten queries through the shipped index: 50 ranked slots, one score
+differing by 1 — and that one was a note whose prose this session had just edited, not a path effect. Turning the mode
+on later is then a config line, revertible, and testable against a frozen copy first.
+
+**What scope is actually worth here is a log question, and until 2026-12-01 the log could not answer it.** On one
+bank's 490 inject events, 77 prompts (16 %) carried notes from two or more projects and 83 of 1,319 injected notes
+(6 %) belonged to a project other than the prompt's first — but a row said nothing about where the prompt ran, and
+`sid` is a per-load uuid with no counterpart in the session store, so the split that matters was unanswerable: a
+foreign note inside a project session is something scope excludes, and the same note in a session started from
+`$HOME` or `/tmp` is something scope only hides, silently, because `$HOME` resolves to scope `rodrigolazoti` and
+`/tmp` to `tmp`. `cwd` on the session header and the inject row is what makes that measurable; until enough rows
+carry it, the honest default for `scope.mode` is `off`.
 
 **A bare basename is not an identity, so the path travels with it.** Every place the scope is printed says where
 the name came from — `scope: PencilSprig (git: /Users/you/Projects/PencilSprig; mode auto)`, or `(cwd: /path)` for a
