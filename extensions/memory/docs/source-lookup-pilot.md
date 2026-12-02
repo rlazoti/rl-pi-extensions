@@ -97,16 +97,40 @@ Median first-hit time for the lookup itself: **0.21 s** — the cost is agent tu
   is honest about the essay's mechanism and dishonest about what a single lookup tool would do.
 * `pi -p --no-session` was used throughout, so the pilot added nothing to the corpus it measured.
 
+## Ranking, measured separately (same corpus, same 12 labels)
+
+Recall here means: the turn labelled as the source appears in the top N. Three fixes, each measured
+against the same labels.
+
+| Change | top-1 | top-3 |
+|---|---|---|
+| Project-narrow search, first version (stop once the project answers) | 0/9 | 0/9 |
+| Search every session, in-project as a tie-break only | 7/9 | 7/9 |
+| Same, plus recall judged on the whole turn instead of a 500-character preview | 6/9 | 7/9 |
+| Rarity-weighted coverage (IDF mean) + prefix match on punctuated words (`rl-`) | **6/9** | **8/9** |
+
+- **The wall was the biggest defect, not the scorer.** A search that stops at the first in-project hit
+  found nothing at all, and kept finding *something* wrong, so it never widened.
+- **Preview-based recall lies.** Checking only the first 500 characters reported a real hit as a miss:
+  the deciding sentence sat at character 1,900 of a long message. The check now reads the whole turn.
+- **Prefix matching has to be narrow.** Matching any short keyword meant the query word "me" matched
+  "memory", "member" and "same", and four labelled sources fell out of the top 3. Restricted to words
+  of five letters or more, or containing `-`, `_`, `.` or `<`, it recovers `rl-` and loses nothing.
+- **IDF beats a keyword count at top-3 (8/9 against 7/9) and ties at top-1.** So hand the reader three
+  dated citations rather than one: the origin sits at position 2 often enough that a single-citation
+  arm inherits a miss. The remaining top-3 miss, `mm-intent-files`, is the case whose label is itself
+  wrong (see the corrections above), so it is partly a labelling artifact.
+
 ## Recommendation
 
 Do not build transcript search as an always-on injector. Build these, in this order:
 
 1. **File what the log proved is missing.** The branch pattern, the address-and-exception rule, and
    the "Save this to memory?" rule, each with its date as source. Cheap, permanent, no new machinery.
-2. **Give the lookup a keyword mode** (`--all` / `--any` with the ranker already in `rank.py`) and
-   keep phrase mode for exact recall. Fix the ranking so a long pasted document cannot outrank a
-   short deciding turn — score per-word rarity, not raw overlap, and prefer shorter turns at equal
-   overlap.
+2. **Give the lookup a keyword mode** (`rank2.py`, scorer `idf`) and keep phrase mode for exact
+   recall: 8/9 of the findable questions have their source in the top 3, against 0/9 while the search
+   stopped at the project boundary. Do not ship a single-citation answer — pass the top three with
+   their dates and let the reader choose.
 3. **Say what a search cannot prove.** Any tool that answers "no matches" must print that it searched
    N files for the given terms and that absence is not evidence. Both over-claims in this pilot came
    from an empty result being read as a fact.
