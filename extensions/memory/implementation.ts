@@ -50,7 +50,7 @@ import { TopicContext, selectContext, floorSearch } from "./retrieval.js";
 import { caveatText, decisionCaveat, surfaceCaveat } from "./decisionCaveat.js";
 import { archiveReason, auditCarryForward, knowledgeFit } from "./maintenance.js";
 import { MemoryReviewer } from "./review.js";
-import { describeScope, detectScope, scopeFolders, scopeLabel, scopeReason } from "./scope.js";
+import { captureGuideline, describeScope, detectScope, scopeFolders, scopeLabel, scopeReason } from "./scope.js";
 import { RevisionStore, internalPath } from "./revisions.js";
 import { changeSetting, parseSettings, settingsLines, SETTING_SPECS, type RuntimeSettings } from "./settings.js";
 import { NO_REJECTIONS, checkDailyWrite, type GateState } from "./writeGates.js";
@@ -1182,8 +1182,10 @@ export default function (pi: ExtensionAPI) {
 				: []),
 
 			// ── Proactive knowledge capture ──
+			// Where a note goes is `captureGuideline`'s decision (scope.ts): it is the only thing that ever
+			// fills a scoped folder, and the flat wording is pinned so an off bank reads as it always did.
 			"When the user establishes conventions, tone/voice rules, architectural decisions, workflow preferences, " +
-				"or any reusable guidance — immediately store it as a knowledge file in knowledge/<name>.md. " +
+				"or any reusable guidance — immediately store it " + captureGuideline(activeScope.name) +
 				"Don't wait to be asked. Knowledge files are for things that should survive beyond today. " +
 				"If you'd need to re-derive it in a future session, it belongs in knowledge/.",
 			"Write bank files with memory_update, not the harness file tools: it creates a missing file, and its " +

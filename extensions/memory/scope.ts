@@ -36,6 +36,21 @@ export function scopeReason(rel: string, active: ActiveScope): string | null {
 	const name = fileScope(rel);
 	return name !== null && name !== active.name ? `scope ${name} is outside ${active.name ?? "unresolved explicit scope"} (still searchable)` : null;
 }
+/**
+ * Where the model is told to put a new knowledge note. Eligibility is read from the path and no tool
+ * relocates a note, so this sentence is the only thing that ever fills a scoped folder — an agent never
+ * told about `knowledge/<scope>/` writes everything flat and the mode has nothing to filter. Null keeps
+ * the pre-scope wording, byte for byte: the guideline is rendered when the tool registers, so it reflects
+ * the config at load, which is the same rule every other setting follows (a change needs a reload).
+ */
+export function captureGuideline(name: string | null): string {
+	// A dot-named project directory (`~/.emacs.d`, so scope `.emacs.d`) has no usable folder: a note under
+	// `knowledge/.emacs.d/` is skipped by the index and leaves search as well as injection — that is how
+	// `.retired/` stays invisible. Such a scope is told the flat path even though it is scoped.
+	if (!name || name.startsWith(".")) return "as a knowledge file in knowledge/<name>.md. ";
+	return `as a knowledge file — project-only notes in knowledge/${name}/<name>.md, and anything another project could use flat in knowledge/<name>.md. `;
+}
+
 export function describeScope(active: ActiveScope): string {
 	return `scope: ${active.name ?? (active.mode === "off" ? "off" : "unresolved")} (${active.source}; mode ${active.mode})`;
 }

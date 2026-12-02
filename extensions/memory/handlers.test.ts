@@ -29,6 +29,7 @@ process.env.PI_MEMORY_DIR = BANK;
 
 /* Imported here rather than at the top: these read the bank root at evaluation time. */
 const { dayString } = await import("./calendar.js");
+const { captureGuideline } = await import("./scope.js");
 const { logEvent, logFilePath, sessionId, summarizeLog } = await import("./usage-log.js");
 const { default: memoryExtension } = await import("./index.js");
 
@@ -2667,6 +2668,18 @@ describe("scope eligibility in the real handler", () => {
 		expect(content).not.toContain("AlphaOnly"); expect(content).not.toContain("BetaOnly"); expect(content).toContain("Global luminary");
 		await commands.get("memory").handler("scope", ctx); expect(notifications.at(-1)?.message).toContain("not injected here");
 		await commands.get("memory").handler("doctor", ctx); expect(notifications.at(-1)?.message).toContain("scope is unresolved");
+	});
+	it("renders the capture guideline from the scope module, at load time", async () => {
+		// The guideline is part of the tool registration, so it reflects the config at load: turning scope on
+		// mid-session changes what injection filters but not this sentence until a reload. Pinned, because the
+		// difference between "filtered now" and "told where to write now" is otherwise invisible.
+		const guidelines: string = tools.get("memory_update").promptGuidelines.join("\n");
+		expect(guidelines).toContain("immediately store it " + captureGuideline(null));
+		await commands.get("memory").handler("config scope.mode explicit", ctx);
+		await commands.get("memory").handler("config scope.name scope-a", ctx);
+		await freshSession();
+		expect(await injectedContent(userEvent("luminary"))).toContain("scope: scope-a (explicit");
+		expect(tools.get("memory_update").promptGuidelines.join("\n")).toContain("immediately store it " + captureGuideline(null));
 	});
 	it("keeps scope-off model context byte-compatible with missing scope config", async () => {
 		write("config.json", JSON.stringify({ scope: { mode: "off" } })); await freshSession();

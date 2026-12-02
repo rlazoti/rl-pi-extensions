@@ -360,6 +360,17 @@ An unparseable config.json falls back to the defaults silently; `/memory doctor`
 
 Eligibility is derived from the path at read time, never stored: `knowledge/shared/` and flat `knowledge/*.md` stay global, `knowledge/<scope>/` is injectable only in that scope. The scope comes from `ctx.cwd` at the nearest `.git` (directory or worktree file), else the `cwd` basename; `scope.name` wins, and `scope.mode explicit` refuses to guess. Because it is a guess, it is printed in the injected header, in `/memory status`, in `/memory scope` and in `/memory doctor`, and an unresolved explicit scope fails closed for project folders (flat/shared still work) rather than injecting everything.
 
+**A scope only exists if something writes into it.** Eligibility is derived from the path, and no tool moves a
+note, so the capture guidance in the injected block names the scoped path while a scope is active —
+*project-only notes in `knowledge/<scope>/<name>.md`, anything another project could use flat in
+`knowledge/<name>.md`* — and says the flat sentence, byte-identical to before, when the mode is off. Existing notes
+are never relocated: turning scope on mid-stream is a decision about where *future* notes go, plus a manual move of
+the ones you want scoped. Two traps in that move, both from the code: the folder name has to equal the directory
+basename the scope is detected from, case-sensitively (`PencilSprig`, not `pencilsprig`, and renaming the directory
+orphans the folder — `doctor` reports the orphan), and a dot-named project directory (`~/.emacs.d`) cannot host a
+scope folder at all, because dot-directories are what the index skips — a note under `knowledge/.emacs.d/` leaves
+**search** as well as injection, which is how `.retired/` stays invisible.
+
 The asymmetry is deliberate: **injection** filters by scope, **`memory_search`** does not — it labels each hit `project:<name>` or `global`, because an asked question must stay answerable across projects or the agent writes a duplicate. `doctor` lists folder counts and marks scopes not eligible here, so a renamed project directory is visible instead of silently orphaned.
 
 This is not a privacy wall and not a shadowing rule: a narrower note is not a more correct note, so nothing is hidden from search or given authority. For a real wall, use separate `PI_MEMORY_DIR` banks. Measured in the design that preceded it (`docs/project-scope-design.md`), scoping removes other projects' files and nothing else — generic-word noise inside the eligible set is the separate problem the relevance policy addresses.

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { DEFAULT_SCOPE, detectScope, fileScope, scopeReason, validScopeName } from "./scope.js";
+import { captureGuideline, DEFAULT_SCOPE, detectScope, fileScope, scopeReason, validScopeName } from "./scope.js";
 import { MemoryIndex } from "./search.js";
 import { parseSettings } from "./settings.js";
 describe("optional path-derived scope", () => {
@@ -39,5 +39,15 @@ describe("optional path-derived scope", () => {
 			expect(index.searchForContext("zephyrledger", 1, undefined, { filter: (rel) => !scopeReason(rel, active) }).map((r) => r.path)).toEqual(["knowledge/alpha/note.md"]);
 			expect(index.search("zephyrledger", 20).some((r) => r.path.startsWith("knowledge/beta/"))).toBe(true);
 		} finally { fs.rmSync(root, { recursive: true, force: true }); }
+	});
+	it("names the folder a new note should go in, and only a folder the index can see", () => {
+		// Pinned byte-for-byte: this is what a bank with scope off has always been told.
+		expect(captureGuideline(null)).toBe("as a knowledge file in knowledge/<name>.md. ");
+		expect(captureGuideline("gravel-job-estimator")).toContain("knowledge/gravel-job-estimator/<name>.md");
+		expect(captureGuideline("gravel-job-estimator")).toContain("flat in knowledge/<name>.md");
+		// `.emacs.d` is a real scope name here (~/.emacs.d is a git repo) and a dot-directory is skipped by
+		// scanMarkdownFiles, so pointing a note there would delete it from search, not merely un-scope it.
+		expect(captureGuideline(".emacs.d")).toBe(captureGuideline(null));
+		expect(captureGuideline("")).toBe(captureGuideline(null));
 	});
 });
