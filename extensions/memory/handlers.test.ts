@@ -2654,6 +2654,30 @@ describe("scope eligibility in the real handler", () => {
 		await freshSession();
 	});
 	afterEach(async () => { for (const file of files) fs.rmSync(path.join(BANK, file), { force: true }); write("config.json", previousConfig); await freshSession(); });
+	it("reports a scope name two directories share, once, and names both paths", async () => {
+		// A scope is a bare basename: two checkouts called `widgetkit` are one scope, which is fine for a
+		// second clone of one project and wrong for two projects. The code cannot tell those apart, so the
+		// change of sighting is shown once, with both paths, and not repeated every prompt.
+		write("config.json", JSON.stringify({ scope: { mode: "auto", name: "" } }));
+		const here = process.cwd();
+		const a = fs.mkdtempSync(path.join(os.tmpdir(), "scope-twin-a-")), b = fs.mkdtempSync(path.join(os.tmpdir(), "scope-twin-b-"));
+		try {
+			fs.mkdirSync(path.join(a, "widgetkit")); fs.mkdirSync(path.join(b, "widgetkit"));
+			// macOS reports a chdir'd tmpdir as /private/var, so compare the path the code really saw.
+			const dirA = fs.realpathSync(path.join(a, "widgetkit")), dirB = fs.realpathSync(path.join(b, "widgetkit"));
+			process.chdir(dirA); await freshSession();
+			const first = await injectedContent(userEvent("luminary"));
+			expect(first).toContain("scope: widgetkit (cwd:"); expect(first).toContain(dirA);
+			expect(first).not.toContain("serves both");                            // nothing known yet: recorded in silence
+			process.chdir(dirB); await freshSession();
+			const second = await injectedContent(userEvent("luminary"));
+			expect(second).toContain("serves both"); expect(second).toContain(dirA); expect(second).toContain("scope.name");
+			await freshSession();
+			expect(await injectedContent(userEvent("luminary"))).not.toContain("serves both");
+			const seen = JSON.parse(fs.readFileSync(path.join(BANK, ".scope-paths.json"), "utf8"));
+			expect(seen.widgetkit).toBe(dirB);           // one entry per name, newest sighting wins; other names keep their own
+		} finally { process.chdir(here); fs.rmSync(a, { recursive: true, force: true }); fs.rmSync(b, { recursive: true, force: true }); }
+	});
 	it("injects flat/shared/current-project files, labels explicit cross-project search, and explains exclusions", async () => {
 		const content = await injectedContent(userEvent("luminary procedure"));
 		expect(content).toContain("scope: scope-a (explicit"); expect(content).toContain("AlphaOnly");

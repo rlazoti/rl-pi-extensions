@@ -110,6 +110,7 @@ BM25 ranks on shared words, and there is no synonym bridge and no embedding mode
 Confident and direct. No hedging words like "maybe" or "perhaps".
 
 ## Source
+- 2026-12-01 — Rodrigo, in session: chose visible identity over keying on the git remote or explicit-only naming, and insisted on the constraint that a project is not necessarily a git repo; approved moving 28 live + 5 parked notes afterwards.
 - Rodrigo, 2026-10-02, proposal review thread
 ```
 
@@ -358,7 +359,7 @@ An unparseable config.json falls back to the defaults silently; `/memory doctor`
 /memory config scope.name my-app    # override the guess; "" clears it
 ```
 
-Eligibility is derived from the path at read time, never stored: `knowledge/shared/` and flat `knowledge/*.md` stay global, `knowledge/<scope>/` is injectable only in that scope. The scope comes from `ctx.cwd` at the nearest `.git` (directory or worktree file), else the `cwd` basename; `scope.name` wins, and `scope.mode explicit` refuses to guess. Because it is a guess, it is printed in the injected header, in `/memory status`, in `/memory scope` and in `/memory doctor`, and an unresolved explicit scope fails closed for project folders (flat/shared still work) rather than injecting everything.
+Eligibility is derived from the path at read time, never stored: `knowledge/shared/` and flat `knowledge/*.md` stay global, `knowledge/<scope>/` is injectable only in that scope. The scope comes from `ctx.cwd` at the nearest `.git` (directory or worktree file), else the `cwd` basename — and the fallback is the common case, not the exotic one: **a project need not be a git repo**, and measured on one bank's 50 recorded working directories 28 had no `.git` ancestor at all, including its two busiest (`$HOME`, `/private/tmp`). Inside a repo any subdirectory names the repo's scope; in a plain directory each level names its own. `scope.name` wins, and `scope.mode explicit` refuses to guess. Because it is a guess, it is printed in the injected header, in `/memory status`, in `/memory scope` and in `/memory doctor`, and an unresolved explicit scope fails closed for project folders (flat/shared still work) rather than injecting everything.
 
 **A scope only exists if something writes into it.** Eligibility is derived from the path, and no tool moves a
 note, so the capture guidance in the injected block names the scoped path while a scope is active —
@@ -370,6 +371,16 @@ basename the scope is detected from, case-sensitively (`PencilSprig`, not `penci
 orphans the folder — `doctor` reports the orphan), and a dot-named project directory (`~/.emacs.d`) cannot host a
 scope folder at all, because dot-directories are what the index skips — a note under `knowledge/.emacs.d/` leaves
 **search** as well as injection, which is how `.retired/` stays invisible.
+
+**A bare basename is not an identity, so the path travels with it.** Every place the scope is printed says where
+the name came from — `scope: PencilSprig (git: /Users/you/Projects/PencilSprig; mode auto)`, or `(cwd: /path)` for a
+non-git project — because two directories with the same basename are one scope, and in that same session history
+`ledger`, `test1` and `todo-list` each merged two unrelated projects. Two checkouts of one project merging is usually
+wanted, and no rule can tell those two cases apart, so the bank records the last directory seen per scope name in
+`.scope-paths.json` (a dot-file, so the index skips it) and the first prompt that meets a known name from a different
+directory carries `scope "x" was last used from … and is now … — knowledge/x/ serves both`, naming the fix
+(`scope.name`). Shown once per relocation rather than every prompt; `doctor` repeats it while it stands. Working rule:
+scope a project only when its directory name is unique among the directories you start Pi in — never `repo`, `tmp`, `test1`.
 
 The asymmetry is deliberate: **injection** filters by scope, **`memory_search`** does not — it labels each hit `project:<name>` or `global`, because an asked question must stay answerable across projects or the agent writes a duplicate. `doctor` lists folder counts and marks scopes not eligible here, so a renamed project directory is visible instead of silently orphaned.
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { captureGuideline, DEFAULT_SCOPE, detectScope, fileScope, scopeReason, validScopeName } from "./scope.js";
+import { captureGuideline, DEFAULT_SCOPE, describeScope, detectScope, fileScope, scopePathNotice, scopeReason, validScopeName } from "./scope.js";
 import { MemoryIndex } from "./search.js";
 import { parseSettings } from "./settings.js";
 describe("optional path-derived scope", () => {
@@ -23,11 +23,42 @@ describe("optional path-derived scope", () => {
 		try {
 			const repo = path.join(root, "alpha"), nested = path.join(repo, "packages/widget"); fs.mkdirSync(nested, { recursive: true });
 			fs.writeFileSync(path.join(repo, ".git"), "gitdir: /unused/worktree\n");
-			expect(detectScope({ mode: "auto", name: "" }, nested)).toEqual({ mode: "auto", name: "alpha", source: "git" });
+			expect(detectScope({ mode: "auto", name: "" }, nested)).toEqual({ mode: "auto", name: "alpha", source: "git", at: repo });
 			expect(detectScope({ mode: "auto", name: "override" }, nested).source).toBe("explicit");
 			fs.mkdirSync(path.join(nested, ".git")); expect(detectScope({ mode: "auto", name: "" }, nested).name).toBe("widget");
 			expect(detectScope({ mode: "auto", name: "" }, path.join(root, "no-repo")).source).toBe("cwd");
 		} finally { fs.rmSync(root, { recursive: true, force: true }); }
+	});
+	it("prints the directory a scope name came from, because a basename is not an identity", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "scope-identity-"));
+		try {
+			const repo = path.join(root, "PencilSprig"), nested = path.join(repo, "src/pages");
+			fs.mkdirSync(nested, { recursive: true }); fs.mkdirSync(path.join(repo, ".git"));
+			const loose = path.join(root, "test4"); fs.mkdirSync(loose);
+			// A git project: the repo root is the identity, so any subdirectory names the same scope.
+			const git = detectScope({ mode: "auto", name: "" }, nested);
+			expect(git).toMatchObject({ name: "PencilSprig", source: "git", at: repo });
+			expect(describeScope(git)).toContain(`git: ${repo}`);
+			// A project need not be a git repo — 28 of one bank's 50 recorded cwds had no `.git` ancestor,
+			// including the two busiest ($HOME and /tmp) — so the cwd half is the common case, and printed.
+			const fromCwd = detectScope({ mode: "auto", name: "" }, loose);
+			expect(fromCwd).toMatchObject({ name: "test4", source: "cwd", at: loose });
+			expect(describeScope(fromCwd)).toContain(`cwd: ${loose}`);
+			// An explicit name still says where the session is, and `off` stays the byte-compat line.
+			expect(describeScope(detectScope({ mode: "explicit", name: "my-app" }, loose))).toContain(`scope: my-app (explicit: ${loose}; mode explicit)`);
+			expect(describeScope(detectScope({ mode: "off", name: "" }, loose))).toBe("scope: off (off; mode off)");
+		} finally { fs.rmSync(root, { recursive: true, force: true }); }
+	});
+	it("says so when a known scope name reappears from a different directory", () => {
+		const active = { mode: "auto", name: "test1", source: "cwd", at: "/Users/me/B/test1" } as const;
+		expect(scopePathNotice(null, active)).toBeNull();                          // first sighting: record, stay quiet
+		expect(scopePathNotice("/Users/me/B/test1", active)).toBeNull();           // same directory, nothing to say
+		expect(scopePathNotice("", active)).toBeNull();
+		expect(scopePathNotice("/Users/me/A/test1", active)).toContain("/Users/me/A/test1");
+		expect(scopePathNotice("/Users/me/A/test1", active)).toContain("knowledge/test1/ serves both");
+		expect(scopePathNotice("/Users/me/A/test1", active)).toContain("scope.name"); // the way out is named, not implied
+		expect(scopePathNotice("/Users/me/A/test1", { ...active, name: null })).toBeNull();
+		expect(scopePathNotice("/Users/me/A/test1", { ...active, at: "" })).toBeNull();
 	});
 	it("excludes other projects before the candidate cap, without hiding them from explicit search", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "scope-ranking-"));

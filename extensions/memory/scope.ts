@@ -3,27 +3,36 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 export interface ScopeConfig { mode: "off" | "auto" | "explicit"; name: string }
 export const DEFAULT_SCOPE: ScopeConfig = { mode: "off", name: "" };
-export interface ActiveScope { mode: ScopeConfig["mode"]; name: string | null; source: "off" | "explicit" | "git" | "cwd" | "unavailable" }
+export interface ActiveScope {
+	mode: ScopeConfig["mode"];
+	name: string | null;
+	source: "off" | "explicit" | "git" | "cwd" | "unavailable";
+	/** The directory the name came from: the repo root when a `.git` was found, else the resolved cwd. */
+	at: string;
+}
 export function validScopeName(name: string): boolean {
 	return name.length > 0 && name.length <= 100 && name.trim() === name && ![".", "..", "shared"].includes(name) && !/[\\/\p{Cc}]/u.test(name);
 }
 export function detectScope(config: ScopeConfig, cwd: string): ActiveScope {
-	if (config.mode === "off") return { mode: "off", name: null, source: "off" };
-	if (validScopeName(config.name)) return { mode: config.mode, name: config.name, source: "explicit" };
-	if (config.mode === "explicit") return { mode: config.mode, name: null, source: "unavailable" };
-	let at = path.resolve(cwd);
+	const here = path.resolve(cwd);
+	if (config.mode === "off") return { mode: "off", name: null, source: "off", at: "" };
+	if (validScopeName(config.name)) return { mode: config.mode, name: config.name, source: "explicit", at: here };
+	if (config.mode === "explicit") return { mode: config.mode, name: null, source: "unavailable", at: here };
+	let at = here;
 	for (;;) {
 		try {
 			const marker = fs.lstatSync(path.join(at, ".git"));
 			if (marker.isDirectory() || marker.isFile()) {
 				const name = path.basename(at);
-				return { mode: config.mode, name: validScopeName(name) ? name : null, source: validScopeName(name) ? "git" : "unavailable" };
+				return { mode: config.mode, name: validScopeName(name) ? name : null, source: validScopeName(name) ? "git" : "unavailable", at };
 			}
 		} catch {}
 		const parent = path.dirname(at); if (parent === at) break; at = parent;
 	}
-	const name = path.basename(path.resolve(cwd));
-	return { mode: config.mode, name: validScopeName(name) ? name : null, source: validScopeName(name) ? "cwd" : "unavailable" };
+	// A project need not be a git repo — measured on one bank's 50 recorded cwds, 28 had no `.git`
+	// ancestor at all — so the cwd fallback is the common case, not the exotic one.
+	const name = path.basename(here);
+	return { mode: config.mode, name: validScopeName(name) ? name : null, source: validScopeName(name) ? "cwd" : "unavailable", at: here };
 }
 /** Null means global; flat and shared notes stay compatible with existing banks. */
 export function fileScope(rel: string): string | null {
@@ -51,8 +60,24 @@ export function captureGuideline(name: string | null): string {
 	return `as a knowledge file — project-only notes in knowledge/${name}/<name>.md, and anything another project could use flat in knowledge/<name>.md. `;
 }
 
+/**
+ * The directory the name came from travels with it. A scope is a bare basename, so two directories
+ * with the same basename are one scope (`test1`, `ledger`, `todo-list` were all real collisions in one
+ * bank) and nothing else on screen distinguishes them; without the path the merge is invisible.
+ */
 export function describeScope(active: ActiveScope): string {
-	return `scope: ${active.name ?? (active.mode === "off" ? "off" : "unresolved")} (${active.source}; mode ${active.mode})`;
+	const label = active.name ?? (active.mode === "off" ? "off" : "unresolved");
+	return `scope: ${label} (${active.at ? `${active.source}: ${active.at}` : active.source}; mode ${active.mode})`;
+}
+
+/**
+ * One scope name, two directories: `knowledge/<name>/` now serves both. That is fine for a second
+ * checkout of one project and wrong for two projects that share a basename, and no rule in the code
+ * can tell those apart — so the change of sighting is reported once, naming both paths.
+ */
+export function scopePathNotice(known: string | null, active: ActiveScope): string | null {
+	if (!active.name || !active.at || !known || known === active.at) return null;
+	return `scope "${active.name}" was last used from ${known} and is now ${active.at} — knowledge/${active.name}/ serves both. If they are different projects, separate them with /memory config scope.name <folder>.`;
 }
 export function scopeFolders(files: string[], active: ActiveScope): string[] {
 	const groups = new Map<string, { count: number; eligible: boolean }>();

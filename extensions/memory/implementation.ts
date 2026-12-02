@@ -50,7 +50,7 @@ import { TopicContext, selectContext, floorSearch } from "./retrieval.js";
 import { caveatText, decisionCaveat, surfaceCaveat } from "./decisionCaveat.js";
 import { archiveReason, auditCarryForward, knowledgeFit } from "./maintenance.js";
 import { MemoryReviewer } from "./review.js";
-import { captureGuideline, describeScope, detectScope, scopeFolders, scopeLabel, scopeReason } from "./scope.js";
+import { captureGuideline, describeScope, detectScope, scopeFolders, scopeLabel, scopePathNotice, scopeReason } from "./scope.js";
 import { RevisionStore, internalPath } from "./revisions.js";
 import { changeSetting, parseSettings, settingsLines, SETTING_SPECS, type RuntimeSettings } from "./settings.js";
 import { NO_REJECTIONS, checkDailyWrite, type GateState } from "./writeGates.js";
@@ -163,6 +163,31 @@ function loadSettings(): RuntimeSettings { return parseSettings(readConfigFile()
 function saveSettings(next: RuntimeSettings): void { patchConfigFile({ ...next }); }
 let settings = loadSettings();
 let activeScope = detectScope(settings.scope, process.cwd());
+
+/**
+ * Where each scope name was last seen, so a basename shared by two directories is reported instead of
+ * silently merging their notes. A dot-file: the index skips it, and it is rewritten only when the path
+ * for a name actually changes, not every prompt.
+ */
+const SCOPE_PATHS = path.join(MEMORY_ROOT, ".scope-paths.json");
+let scopeDrift: string | null = null;
+
+/** Refresh the scope and, when a known name shows up from another directory, keep the notice until it
+ *  has been shown. Cleared at `session_start`, so one relocation is reported once, not per prompt. */
+function syncScope(cwd: string): void {
+	activeScope = detectScope(settings.scope, cwd);
+	if (activeScope.mode === "off" || !activeScope.name || !activeScope.at) { scopeDrift = null; return; }
+	let known: Record<string, string> = {};
+	try {
+		const parsed = JSON.parse(fs.readFileSync(SCOPE_PATHS, "utf8"));
+		if (parsed && typeof parsed === "object") for (const [k, v] of Object.entries(parsed)) if (typeof v === "string") known[k] = v;
+	} catch { /* first run, or an unreadable file: record the sighting in silence */ }
+	const notice = scopePathNotice(known[activeScope.name] ?? null, activeScope);
+	if (notice) scopeDrift = notice;
+	if (known[activeScope.name] !== activeScope.at) {
+		try { fs.writeFileSync(SCOPE_PATHS, JSON.stringify({ ...known, [activeScope.name]: activeScope.at }, null, 2) + "\n", { mode: 0o600 }); } catch { /* a read-only bank loses the sighting, not the scope */ }
+	}
+}
 const revisions = new RevisionStore(MEMORY_ROOT, writeBankFile, acquireWriteLock);
 // Rollover writes through the same recovery-aware writer and lock as the tools.
 const lifecycleDeps: LifecycleDeps = {
@@ -275,6 +300,7 @@ function doctorReport(): { header: string; lines: string[]; warnings: number } {
 	memoryIndex.reconcile();
 	note(describeScope(activeScope));
 	if (activeScope.mode !== "off" && !activeScope.name) warn("scope is unresolved — project folders are not injected; set scope.name or choose scope.mode off");
+	if (scopeDrift) warn(scopeDrift);
 	for (const line of scopeFolders(scanMarkdownFiles(KNOWLEDGE_DIR, MEMORY_ROOT).map((f) => f.id), activeScope).slice(0, 10)) note(line);
 	try {
 		const history = revisions.list(null, settings.revisions);
@@ -739,7 +765,8 @@ export default function (pi: ExtensionAPI) {
 		settings = loadSettings();
 		gateState = NO_REJECTIONS;
 		gateRefusals = 0;
-		activeScope = detectScope(settings.scope, ctx.cwd ?? process.cwd());
+		scopeDrift = null;
+		syncScope(ctx.cwd ?? process.cwd());
 		topic.clear();
 		// Scaffold on every session, not only at load. A deleted or emptied core
 		// file used to stay missing until Pi restarted, while doctor advised "run a
@@ -870,9 +897,10 @@ export default function (pi: ExtensionAPI) {
 		// Nothing to inject this turn
 		if (!injectAP && !injectDC && !injectKnowledge && !injectHistory) return;
 
-		activeScope = detectScope(settings.scope, ctx.cwd ?? process.cwd());
+		syncScope(ctx.cwd ?? process.cwd());
 		const parts: string[] = ["# Memory Bank Context\n"];
 		if (activeScope.mode !== "off") parts.push(`${describeScope(activeScope)}; flat/shared knowledge remains global.\n`);
+		if (scopeDrift) parts.push(`> ${scopeDrift}\n`);
 		const coreFiles: string[] = [];
 		// Core text as it stood before any knowledge was appended. The log reports how much
 		// of a prompt's budget was core and hashes it, because "the same core twice" and
@@ -1684,8 +1712,8 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			if (trimmed === "scope") {
-				activeScope = detectScope(settings.scope, ctx.cwd ?? process.cwd());
-				ctx.ui.notify([describeScope(activeScope), ...scopeFolders(scanMarkdownFiles(KNOWLEDGE_DIR, MEMORY_ROOT).map((f) => f.id), activeScope), "Override with /memory config scope.name <folder>; scope.mode is off | auto | explicit. Core/history and flat/shared knowledge remain global; this is not a privacy wall."].join("\n"), "info");
+				syncScope(ctx.cwd ?? process.cwd());
+				ctx.ui.notify([describeScope(activeScope), ...(scopeDrift ? [`\u26a0 ${scopeDrift}`] : []), ...scopeFolders(scanMarkdownFiles(KNOWLEDGE_DIR, MEMORY_ROOT).map((f) => f.id), activeScope), "Override with /memory config scope.name <folder>; scope.mode is off | auto | explicit. Core/history and flat/shared knowledge remain global; this is not a privacy wall."].join("\n"), "info");
 				return;
 			}
 			if (trimmed === "revisions" || trimmed.startsWith("revisions ")) {
@@ -1743,7 +1771,7 @@ export default function (pi: ExtensionAPI) {
 					if (!value) { ctx.ui.notify(settingsLines(settings).find((line) => line.trimStart().startsWith(key + " ="))!, "info"); return; }
 					try {
 						const next = changeSetting(settings, key, value); saveSettings(next); settings = next; topic.clear();
-						activeScope = detectScope(settings.scope, ctx.cwd ?? process.cwd());
+						syncScope(ctx.cwd ?? process.cwd());
 						injectedTypes.knowledge = false; injectedTypes.history = false;
 						if (key === "maintenance.review") {
 							if (settings.maintenance.review === "off") reviewer.cancel();
