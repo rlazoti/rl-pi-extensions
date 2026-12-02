@@ -14,8 +14,10 @@
  * is what decides whether this ships.
  *
  * Modes (`retrieval.decisionCaveat`): `off` (default), `open` (name the line that leaves the matter
- * open — the measured-safe half), `report` (also claim that nothing decides it, which this bank's own
- * measurement says is wrong often enough to stay opt-in).
+ * open), `report` (also claim that nothing decides it). Both halves are unmeasured on a real bank: the
+ * run first cited as their evidence quoted a log format this extension does not write and note names
+ * that are not in the bank, so it was withdrawn on 2026-12-01 and `off` stayed the default. Enable it
+ * on a measurement, not on this comment.
  */
 import { contentTerms } from "./search.js";
 
