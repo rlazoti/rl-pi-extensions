@@ -41,10 +41,19 @@ describe("frozen evaluation", () => {
 		expect(balanced.ownerReviewed).toBe(false);
 	});
 	it("passes frozen scope-collision labels through the same handler", () => {
+		// Project scope ranks instead of hiding, so this corpus is the only place the rank half of the
+		// contract is measured: a scope rule that ignored the directory would still score recall 1.
 		for (const policy of ["legacy", "balanced"]) {
 			const run = spawnSync(process.execPath, ["scripts/evaluate-retrieval.mjs", "--json", "--strict", "--policy", policy, "--corpus", "fixtures/retrieval/scope-corpus.json"], { cwd: process.cwd(), encoding: "utf8" });
-			expect(run.status, run.stderr || run.stdout).toBe(0); const report = JSON.parse(run.stdout);
+			expect(run.status, run.stderr || run.stdout).toBe(0);
+			const report = JSON.parse(run.stdout);
 			expect(report.recall).toBe(1); expect(report.correctNone).toBe(report.noMemory); expect(report.ownerReviewed).toBe(false);
+			expect(report.violations).toEqual([]);
+			// A harness that stopped reading the rank labels would report zero checks and still exit 0.
+			expect(report.rankChecks.length).toBeGreaterThanOrEqual(5);
+			expect(report.rankChecks).toContain("alpha-first:above");
+			// The cost of ranking instead of hiding is reported, not hidden: the foreign note still takes a slot.
+			expect(report.precision).toBeLessThan(1);
 		}
 	});
 	it("runs the shipped handler, excluding core and named-only files from admitted slots",  () => {

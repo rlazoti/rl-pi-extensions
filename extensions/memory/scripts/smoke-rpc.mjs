@@ -89,13 +89,16 @@ const PROBES = [
 		level: "info",
 		required: ["logs", "one JSON line per event"],
 	},
-	// The two opt-in features must answer on a bank that has not opted in, and say what
-	// would have to be set: a command that only works once configured is not a command.
+	// Scope ships unconfigured and finds the project from the directory, so this package's own repo is
+	// the project here. A stranger's first run must get an answer and no homework: the settings this
+	// command used to ask for are the ones automatic mode removed.
 	{
 		prompt: "/memory scope",
-		needle: "Override with /memory config scope.name",
+		// `/memory status` also names the project, so the needle is the line only this command closes with.
+		needle: "not a privacy wall",
 		level: "info",
-		required: ["mode off", "flat/shared knowledge remain global"],
+		required: ["project scope: ", "shared knowledge stays global"],
+		forbidden: ["set /memory config scope.roots", "use scope.name", "mode mapped", "scope is unresolved"],
 	},
 	{
 		prompt: "/memory revisions",
@@ -132,6 +135,12 @@ function evaluate() {
 	const missing = spec.required.filter((needle) => !notice.message.includes(needle));
 	if (missing.length > 0) {
 		done(1, `FAIL: ${spec.prompt} missing ${JSON.stringify(missing)}.\nGot: ${notice.message}`);
+		return;
+	}
+	// A message that says the right thing *and* the thing that was removed is still a regression.
+	const said = (spec.forbidden ?? []).filter((needle) => notice.message.includes(needle));
+	if (said.length > 0) {
+		done(1, `FAIL: ${spec.prompt} must not say ${JSON.stringify(said)}.\nGot: ${notice.message}`);
 		return;
 	}
 	if (notice.notifyType !== spec.level) {

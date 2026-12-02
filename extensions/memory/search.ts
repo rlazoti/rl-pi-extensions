@@ -233,6 +233,24 @@ export function topEligibleScore(
 	return 0;
 }
 
+/**
+ * Multiply each score by a per-note factor and re-sort. A factor of 1 for every note leaves the
+ * order exactly as the index produced it, so a bank that never sets a weight gets the list it
+ * always got. Done on the way out rather than inside the index on purpose: the BM25 statistics
+ * every recorded number in this bank was measured against are untouched, which is what a
+ * per-project corpus would have changed.
+ */
+function reweight<T extends { score: number }>(list: T[], weight: (scored: T) => number): T[] {
+	let moved = false;
+	const out = list.map((r) => {
+		const factor = weight(r);
+		if (factor === 1) return r;
+		if (factor !== 0 && Number.isFinite(factor)) moved = true;
+		return factor === 1 || !Number.isFinite(factor) || factor < 0 ? r : { ...r, score: r.score * factor };
+	});
+	return moved ? out.sort((a, b) => b.score - a.score) : out;
+}
+
 export class MemoryIndex {
 	private index: MiniSearch<MemoryDocument>;
 	private root: string;
@@ -360,12 +378,12 @@ export class MemoryIndex {
 		};
 	}
 
-	/** Search the memory bank. Returns ranked results with snippets. */
-	search(query: string, limit = 5): SearchResult[] {
+	/** Search the memory bank. Returns ranked results with snippets. `weight` re-ranks them (see `reweight`). */
+	search(query: string, limit = 5, weight?: (rel: string) => number): SearchResult[] {
 		this.reconcile();
 		if (!query.trim()) return [];
 
-		const results = this.index.search(query).slice(0, limit);
+		const results = (weight ? reweight(this.index.search(query), (r) => weight(String(r.id))) : this.index.search(query)).slice(0, limit);
 		return results.map((r) => {
 			const stored = r as typeof r & { title: string; category: string };
 			const safe = resolveBankPath(this.root, r.id);
@@ -391,7 +409,7 @@ export class MemoryIndex {
 		query: string,
 		limit = 3,
 		minScore?: number,
-		options?: { includeKnowledge?: boolean; includeHistory?: boolean; filter?: (rel: string) => boolean },
+		options?: { includeKnowledge?: boolean; includeHistory?: boolean; filter?: (rel: string) => boolean; weight?: (rel: string) => number },
 	): Array<{ path: string; title: string; content: string; score: number }> {
 		this.reconcile();
 		if (!query.trim()) return [];
@@ -399,8 +417,12 @@ export class MemoryIndex {
 		const includeKnowledge = options?.includeKnowledge ?? true;
 		const includeHistory = options?.includeHistory ?? true;
 
-		// limit*2 candidates, so category filtering can still fill `limit`.
-		const results = this.index.search(query).filter((r) => !options?.filter || options.filter(String(r.id))).slice(0, limit * 2);
+		// limit*2 candidates, so category filtering can still fill `limit`. A weight is applied before
+		// this cut, not after it, or the note the weight would promote is already gone: the whole point
+		// of ranking is which `limit` files win the slots. `topScore` below is then read off the same
+		// numbers the cut used, so the bar a history file has to clear is the bar that applied.
+		const pooled = this.index.search(query).filter((r) => !options?.filter || options.filter(String(r.id)));
+		const results = (options?.weight ? reweight(pooled, (r) => options.weight!(String(r.id))) : pooled).slice(0, limit * 2);
 		const eligibility = { includeKnowledge, includeHistory };
 		const topScore = topEligibleScore(
 			results.map((r) => ({ category: (r as typeof r & { category: string }).category, score: r.score })),

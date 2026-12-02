@@ -84,10 +84,13 @@ export function relevanceReason(score: number, top: number, terms: number, confi
 
 /** Apply the same category admission/top-three cut as production, then a floor to
  * every slot, including rank one. No backfilling rejected slots with weaker hits.
+ * `weight` is handed to the index, so it changes which files win the slots rather than
+ * removing any of them from the pool.
  */
 export function selectContext(index: MemoryIndex, query: string, limit: number,
-	eligibility: { includeKnowledge: boolean; includeHistory: boolean }, config: RetrievalConfig, pathReason: (rel: string) => string | null = () => null) {
-	const candidates = index.searchForContext(query, limit, undefined, { ...eligibility, filter: (rel) => !pathReason(rel) });
+	eligibility: { includeKnowledge: boolean; includeHistory: boolean }, config: RetrievalConfig, pathReason: (rel: string) => string | null = () => null,
+	weight?: (rel: string) => number) {
+	const candidates = index.searchForContext(query, limit, undefined, { ...eligibility, filter: (rel) => !pathReason(rel), weight });
 	const terms = new Set(contentTerms(query)).size;
 	const top = candidates[0]?.score ?? 0;
 	const rejected = new Map<string, string>();

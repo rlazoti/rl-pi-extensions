@@ -27,6 +27,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { Type } from "typebox";
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { acquireBankLock } from "./locks.js";
 import { ERR_OUTSIDE_BANK, isMarkdownPath, resolveBankPath } from "./paths.js";
@@ -50,7 +51,11 @@ import { TopicContext, selectContext, floorSearch } from "./retrieval.js";
 import { caveatText, decisionCaveat, surfaceCaveat } from "./decisionCaveat.js";
 import { archiveReason, auditCarryForward, knowledgeFit } from "./maintenance.js";
 import { MemoryReviewer } from "./review.js";
-import { captureGuideline, describeScope, detectScope, scopeFolders, scopeLabel, scopePathNotice, scopeReason } from "./scope.js";
+import {
+	DEFAULT_TMP_ROOTS, FOREIGN_PROJECT_WEIGHT, assignId, captureGuideline, declaredPaths, describeScope, detectProject, fileScope,
+	knownNames, localNames, projectDirRefusal, queryProjectNames, scopeFolders, scopeLabel, scopePathNotice, scopeWeight, validScopeName,
+	type FsProbe, type ProjectInput,
+} from "./scope.js";
 import { RevisionStore, internalPath } from "./revisions.js";
 import { changeSetting, parseSettings, settingsLines, SETTING_SPECS, type RuntimeSettings } from "./settings.js";
 import { NO_REJECTIONS, checkDailyWrite, type GateState } from "./writeGates.js";
@@ -162,42 +167,105 @@ export function shouldInject(setting: Frequency, alreadyInjected: boolean): bool
 function loadSettings(): RuntimeSettings { return parseSettings(readConfigFile()); }
 function saveSettings(next: RuntimeSettings): void { patchConfigFile({ ...next }); }
 let settings = loadSettings();
-let activeScope = detectScope(settings.scope, process.cwd());
 
 /**
- * Where each scope name was last seen, so a basename shared by two directories is reported instead of
- * silently merging their notes. A dot-file: the index skips it, and it is rewritten only when the path
- * for a name actually changes, not every prompt.
+ * Where each project was last seen (`id → directory`). A dot-file: the index skips it, and it is
+ * rewritten only when a sighting changes. It is also what keeps a directory a project once it has
+ * been one — a tree whose `.git` moved, or one that needed `/memory project here` to be believed
+ * at all, does not have to re-earn its id every session.
  */
 const SCOPE_PATHS = path.join(MEMORY_ROOT, ".scope-paths.json");
 let scopeDrift: string | null = null;
 
+function sightings(): Record<string, string> {
+	const known: Record<string, string> = {};
+	try {
+		const parsed = JSON.parse(fs.readFileSync(SCOPE_PATHS, "utf8"));
+		if (parsed && typeof parsed === "object") for (const [id, at] of Object.entries(parsed)) if (typeof at === "string") known[id] = at;
+	} catch { /* first run, or an unreadable file: detection proceeds without the history */ }
+	return known;
+}
+function recordSighting(id: string, at: string): void {
+	const known = sightings();
+	// One directory, one id: a re-declare must not leave the old name pointing here as well, or the
+	// same project would hold two knowledge folders.
+	for (const [other, dir] of Object.entries(known)) if (dir === at && other !== id) delete known[other];
+	known[id] = at;
+	try { fs.writeFileSync(SCOPE_PATHS, JSON.stringify(known, null, 2) + "\n", { mode: 0o600 }); } catch { /* a read-only bank loses the sighting, not the scope */ }
+}
+function dropSighting(id: string): boolean {
+	const known = sightings();
+	if (!(id in known)) return false;
+	delete known[id];
+	try { fs.writeFileSync(SCOPE_PATHS, JSON.stringify(known, null, 2) + "\n", { mode: 0o600 }); } catch { /* the entry survives on disk; the notice says so */ }
+	return true;
+}
+
+/** The two filesystem questions the project rule asks, so the rule itself stays a table over them. */
+const fsProbe: FsProbe = {
+	isDirectory: (dir) => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } },
+	entries: (dir) => { try { return fs.readdirSync(dir); } catch { return []; } },
+};
+function realDirectory(dir: string): string | null {
+	try {
+		const real = fs.realpathSync.native(dir);
+		return fs.statSync(real).isDirectory() ? real : null;
+	} catch { return null; }
+}
+/** `$TMPDIR` is per-user and per-boot; `os.tmpdir()` is where a test tree lands, which must not become a project. */
+function tmpRoots(): string[] {
+	const extra = [process.env.TMPDIR, os.tmpdir()].map((dir) => (dir ? realDirectory(dir) ?? path.normalize(dir) : null));
+	return [...DEFAULT_TMP_ROOTS, ...extra.filter((dir): dir is string => !!dir)];
+}
+/** Paths the owner wrote in `core/activeProjects.md`, for the case with no marker to read. */
+function declaredRoots(): string[] {
+	const text = readIfExists(path.join(CORE_DIR, "activeProjects.md"));
+	if (!text) return [];
+	const out: string[] = [];
+	for (const dir of declaredPaths(text, os.homedir())) {
+		const real = realDirectory(dir);
+		if (real && !out.includes(real)) out.push(real);
+	}
+	return out;
+}
+function projectInput(cwd: string): ProjectInput {
+	return {
+		// Resolved, because every directory the resolver compares was resolved first: on macOS `/var` is
+		// a symlink to `/private/var`, so an unresolved home silently stops matching its own projects.
+		cwd, home: realDirectory(os.homedir()) ?? os.homedir(), mode: settings.scope.mode, name: settings.scope.name, roots: settings.scope.roots,
+		learned: sightings(), declared: declaredRoots(), tmpRoots: tmpRoots(), probe: fsProbe, real: realDirectory,
+	};
+}
+
 /**
  * The directory the host is working in, for the log. Without it the two shapes of injected noise are
- * indistinguishable: a note from another project that project scope could exclude, and a session started
- * in `$HOME` or `/tmp` where scope would simply hide every scoped folder instead. Measured on this bank's
+ * indistinguishable: a note from another project that ranks below a local one, and a session started
+ * in `$HOME` or `/tmp` where no project is claimed at all. Measured on this bank's
  * log (490 inject events), 16 % of prompts carried notes from two or more projects and 6 % of injected
  * notes belonged to a project other than the prompt's first — that split is what the cwd attributes.
  * `sid` cannot carry it: `sessionId()` is a per-load uuid with no counterpart in Pi's session store.
  */
 const hostCwd = (ctx: { cwd?: string }): string => clip(ctx.cwd ?? process.cwd(), 300);
 
-/** Refresh the scope and, when a known name shows up from another directory, keep the notice until it
+/** Refresh the project and, when a known name shows up from another directory, keep the notice until it
  *  has been shown. Cleared at `session_start`, so one relocation is reported once, not per prompt. */
+/**
+ * Re-read the project for a new directory. A notice is set here and taken by the injection that
+ * shows it, never cleared by a later re-read: `syncScope` runs at session start and again on the
+ * prompt, and the second run sees the sighting the first one just wrote, which used to erase the
+ * notice before any prompt could carry it.
+ */
 function syncScope(cwd: string): void {
-	activeScope = detectScope(settings.scope, cwd);
-	if (activeScope.mode === "off" || !activeScope.name || !activeScope.at) { scopeDrift = null; return; }
-	let known: Record<string, string> = {};
-	try {
-		const parsed = JSON.parse(fs.readFileSync(SCOPE_PATHS, "utf8"));
-		if (parsed && typeof parsed === "object") for (const [k, v] of Object.entries(parsed)) if (typeof v === "string") known[k] = v;
-	} catch { /* first run, or an unreadable file: record the sighting in silence */ }
+	activeScope = detectProject(projectInput(cwd));
+	if (activeScope.mode === "off" || !activeScope.name || !activeScope.at) return;
+	const known = sightings();
 	const notice = scopePathNotice(known[activeScope.name] ?? null, activeScope);
 	if (notice) scopeDrift = notice;
-	if (known[activeScope.name] !== activeScope.at) {
-		try { fs.writeFileSync(SCOPE_PATHS, JSON.stringify({ ...known, [activeScope.name]: activeScope.at }, null, 2) + "\n", { mode: 0o600 }); } catch { /* a read-only bank loses the sighting, not the scope */ }
-	}
+	if (known[activeScope.name] !== activeScope.at) recordSighting(activeScope.name, activeScope.at);
 }
+// After the helpers above on purpose: `projectInput` reads `fsProbe`, and a module-level `const` is
+// not initialized until its line runs.
+let activeScope = detectProject(projectInput(process.cwd()));
 const revisions = new RevisionStore(MEMORY_ROOT, writeBankFile, acquireWriteLock);
 // Rollover writes through the same recovery-aware writer and lock as the tools.
 const lifecycleDeps: LifecycleDeps = {
@@ -309,7 +377,9 @@ function doctorReport(): { header: string; lines: string[]; warnings: number } {
 	const daysAgo = (ms: number) => Math.floor((Date.now() - ms) / 86_400_000);
 	memoryIndex.reconcile();
 	note(describeScope(activeScope));
-	if (activeScope.mode !== "off" && !activeScope.name) warn("scope is unresolved — project folders are not injected; set scope.name or choose scope.mode off");
+	if (activeScope.mode !== "off" && !activeScope.name) {
+		warn(`no project claimed from ${activeScope.at} — every knowledge folder competes, and a new note is filed flat. A project needs a .git, an AGENTS.md, a build file, a path in core/activeProjects.md, or one call: /memory project here <name>`);
+	}
 	if (scopeDrift) warn(scopeDrift);
 	for (const line of scopeFolders(scanMarkdownFiles(KNOWLEDGE_DIR, MEMORY_ROOT).map((f) => f.id), activeScope).slice(0, 10)) note(line);
 	try {
@@ -415,7 +485,7 @@ function doctorReport(): { header: string; lines: string[]; warnings: number } {
 		// 4b. Two records about one topic both get retrieved, and the older, better
 		// written one can rank first. Detection only — which statement still stands
 		// is a question about the world, not about text.
-		const overlaps = overlappingTopics(knowledge.map((f) => f.rel).filter((rel) => !scopeReason(rel, activeScope)));
+		const overlaps = overlappingTopics(knowledge.map((f) => f.rel));
 		for (const pair of overlaps.slice(0, MAX_OVERLAP_WARNINGS)) {
 			warn(
 				`${shortName(pair.a)} and ${shortName(pair.b)} look like one topic (${fileDate(pair.a)} vs ${fileDate(pair.b)}) — ` +
@@ -718,22 +788,80 @@ interface SearchOutcome {
 	results: Array<SearchResult & { scope: string; via?: Via; semanticScore?: number }>;
 	/** Whether semantic search contributed, and if it was tried and did not, why. */
 	semantic: { tried: boolean; used: boolean; reason?: string; detail?: string };
+	/** What the project rank did to this answer, in the answer's own words. Null when scope is off. */
+	projectLine: string | null;
+}
+
+/**
+ * The project ids this bank holds, plus every id the sighting map knows. A question can only name a
+ * project that exists: "release this" names nothing and leaves the directory as the only signal, and
+ * an unknown word must not silently re-rank the bank.
+ */
+function knownProjectNames(): string[] {
+	const names = new Set<string>();
+	for (const rel of memoryIndex.indexedKnowledgePaths()) { const scope = fileScope(rel); if (scope) names.add(scope); }
+	for (const id of Object.keys(sightings())) names.add(id);
+	return [...names];
+}
+
+/** One query's project preference: rank, never removal. See `scopeWeight`. */
+function scopeForQuery(query: string): { weight: (rel: string) => number; named: Set<string> } {
+	if (activeScope.mode === "off") return { weight: () => 1, named: new Set<string>() };
+	const named = queryProjectNames(query, knownProjectNames());
+	// A folder is foreign when it names a project that is not this one. The registry's own sightings
+	// carry that judgement, so a name the owner has been shown counts even when this directory would
+	// not have chosen it, and a flat note or a `shared/` note is never foreign.
+	const seen = sightings();
+	const opts = {
+		local: localNames(seen, activeScope.at, activeScope.name),
+		named,
+		knownNames: knownNames(Object.keys(seen)),
+		weight: FOREIGN_PROJECT_WEIGHT,
+	};
+	return { weight: (rel: string) => scopeWeight(rel, activeScope.name, opts), named };
+}
+
+/**
+ * The line that says what the project rank did to this answer. It counts the slots the reader
+ * actually sees rather than the whole list, and it never claims a note was hidden — a foreign note is
+ * ranked lower, not removed, and a reader who reads the line should be able to check that.
+ */
+function projectLine(scope: { named: Set<string> }, pushed: number, limit: number): string | null {
+	if (activeScope.mode === "off") return null;
+	if (!activeScope.name) return `No project claimed from ${activeScope.at} — notes from every project compete on their own score.`;
+	const where = `project ${activeScope.name} (${activeScope.source}: ${activeScope.at})`;
+	const head = scope.named.size
+		? `The question names ${[...scope.named].join(", ")}, so those notes rank first regardless of ${where}.`
+		: `${where[0].toUpperCase()}${where.slice(1)} — notes from other projects rank below local ones.`;
+	return pushed ? `${head} ${pushed} of the top ${limit} keyword ${limit === 1 ? "result" : "results"} came from another project and rank lower; every result is still returned.` : head;
 }
 
 /**
  * One search for the tool. With `search.semantic` off, or when qmd is missing, slow, not set up or
  * answers badly, this is exactly the keyword search it always was (same results, same text).
  * With semantic hits, the two ranked lists are fused and every result says which found it.
+ * Project rank is applied to the keyword list before either cut, so the project the question names
+ * can win a slot; nothing is filtered out of the bank, which is what makes cross-project recall answerable.
  */
 async function searchBank(query: string, limit: number): Promise<SearchOutcome> {
+	const scope = scopeForQuery(query);
+	const wide = Math.max(limit * 2, 10);
+	const plain = memoryIndex.search(query, wide);
+	// Re-cutting the list the index already returned rather than searching twice: the weight can only
+	// lower a foreign note, so nothing outside this pool can be promoted into the top `limit` by it.
+	const rankedPool = activeScope.mode === "off" ? plain : [...plain].map((r) => ({ ...r, score: r.score * scope.weight(r.path) })).sort((a, b) => b.score - a.score);
+	const top = rankedPool.slice(0, limit);
+	// What the weight cost another project, counted on the slots the answer will show.
+	const displaced = activeScope.mode === "off" ? 0 : plain.slice(0, limit).filter((r) => !top.some((t) => t.path === r.path)).length;
+	const line = projectLine(scope, displaced, limit);
 	const keywordOnly = (semantic: SearchOutcome["semantic"]): SearchOutcome => ({
-		results: memoryIndex.search(query, limit).map((r) => ({ ...r, scope: scopeLabel(r.path) })),
+		results: top.map((r) => ({ ...r, scope: scopeLabel(r.path) })),
 		semantic,
+		projectLine: line,
 	});
 	// A query with no content word searches nothing; a vector search would answer it with noise.
 	if (settings.search.semantic !== "auto" || contentTerms(query).length === 0) return keywordOnly({ tried: false, used: false });
 
-	const wide = Math.max(limit * 2, 10);
 	const outcome = await semanticSearch(MEMORY_ROOT, query, wide, settings.search.semanticTimeoutMs, memoryIndex.knownPaths());
 	if (!outcome.ok) {
 		lastSemantic = { at: Date.now(), ok: false, reason: outcome.reason, detail: outcome.detail };
@@ -744,7 +872,7 @@ async function searchBank(query: string, limit: number): Promise<SearchOutcome> 
 	lastSemantic = { at: Date.now(), ok: true, hits: outcome.hits.length };
 	if (outcome.hits.length === 0) return keywordOnly({ tried: true, used: false });
 
-	const keyword = memoryIndex.search(query, wide);
+	const keyword = activeScope.mode === "off" ? plain : rankedPool;
 	const byPath = new Map(keyword.map((r) => [r.path, r]));
 	const semanticScore = new Map(outcome.hits.map((h) => [h.path, h.score]));
 	const results: SearchOutcome["results"] = [];
@@ -753,7 +881,7 @@ async function searchBank(query: string, limit: number): Promise<SearchOutcome> 
 		if (!base) continue;
 		results.push({ ...base, scope: scopeLabel(f.path), via: f.via, semanticScore: semanticScore.get(f.path) });
 	}
-	return { results, semantic: { tried: true, used: true } };
+	return { results, semantic: { tried: true, used: true }, projectLine: line };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -905,13 +1033,25 @@ export default function (pi: ExtensionAPI) {
 		const injectKnowledge = shouldInject(config.knowledge, injectedTypes.knowledge);
 		const injectHistory = shouldInject(config.history, injectedTypes.history);
 
-		// Nothing to inject this turn
-		if (!injectAP && !injectDC && !injectKnowledge && !injectHistory) return;
-
+		const previousScope = activeScope.name;
 		syncScope(ctx.cwd ?? process.cwd());
+		if (previousScope !== activeScope.name) topic.clear();
+		// Always said when injection runs at all: with no project claimed the guidance is the flat form,
+		// and dropping the line left such a directory with no filing rule.
+		const filing = `For new reusable guidance, store it ${captureGuideline(activeScope.name).trimEnd()}`;
+		// Every content type off is the owner's request for no memory text, and that includes this line.
+		if (!injectAP && !injectDC && !injectKnowledge && !injectHistory) return undefined;
 		const parts: string[] = ["# Memory Bank Context\n"];
-		if (activeScope.mode !== "off") parts.push(`${describeScope(activeScope)}; flat/shared knowledge remains global.\n`);
-		if (scopeDrift) parts.push(`> ${scopeDrift}\n`);
+		// Only say what the rank actually does here: a local note wins a tie, nothing is withheld. When
+		// no project was claimed, saying so is the useful half — a reader who expects a filter would
+		// otherwise conclude from a foreign note that the filter is broken.
+		if (activeScope.mode !== "off") {
+			parts.push(activeScope.name
+				? `${describeScope(activeScope)}; notes from other projects rank below local ones, and a question that names another project is answered from it. Flat and shared knowledge is global; nothing is hidden.\n`
+				: `${describeScope(activeScope)}.\n`);
+		}
+		if (filing) parts.push(`${filing}\n`);
+		if (scopeDrift) { parts.push(`> ${scopeDrift}\n`); scopeDrift = null; }   // shown once, then taken
 		const coreFiles: string[] = [];
 		// Core text as it stood before any knowledge was appended. The log reports how much
 		// of a prompt's budget was core and hashes it, because "the same core twice" and
@@ -964,7 +1104,11 @@ export default function (pi: ExtensionAPI) {
 		const resolved = topic.resolve(prompt, memoryIndex, settings.retrieval);
 		const query = resolved.query;
 		const now = new Date();
-		const pathReason = (rel: string) => scopeReason(rel, activeScope) ?? archiveReason(rel, settings.maintenance.historyMaxDays, now);
+		const pathReason = (rel: string) => archiveReason(rel, settings.maintenance.historyMaxDays, now);
+		// Project rank for this prompt's query: a note from another project keeps competing, at 0.6 of
+		// its score, and a query that names a project overrides the directory. The same function goes to
+		// the log's candidate list below, so the log cannot describe a ranking the injector did not apply.
+		const scope = scopeForQuery(query);
 		let policyRejected = new Map<string, string>();
 		const eligibility = { includeKnowledge: injectKnowledge, includeHistory: injectHistory };
 		let chosen: Array<{ path: string; score: number }> = [];
@@ -976,14 +1120,15 @@ export default function (pi: ExtensionAPI) {
 
 		if (injectKnowledge || injectHistory) {
 			const t0 = Date.now();
-			const selection = selectContext(memoryIndex, query, MAX_INJECTED_FILES, eligibility, settings.retrieval, pathReason);
+			const selection = selectContext(memoryIndex, query, MAX_INJECTED_FILES, eligibility, settings.retrieval, pathReason, scope.weight);
 			const hits = selection.hits;
 			policyRejected = selection.rejected;
 			searchMs = Date.now() - t0;
 			chosen = hits;
 			// Debug and the log both want the rejected candidates too, which
-			// searchForContext has already thrown away by the time it returns.
-			if (debugMode || logCfg.enabled) considered = memoryIndex.search(query, MAX_INJECTED_FILES * 2);
+			// searchForContext has already thrown away by the time it returns. Weighted with the same
+			// function, or the log would report the order the raw index produced rather than the one used.
+			if (debugMode || logCfg.enabled) considered = memoryIndex.search(query, MAX_INJECTED_FILES * 2, scope.weight);
 
 			if (hits.length > 0) {
 				// Decide every hit's fate before writing any of it: the heading and the recency
@@ -1222,10 +1367,8 @@ export default function (pi: ExtensionAPI) {
 				: []),
 
 			// ── Proactive knowledge capture ──
-			// Where a note goes is `captureGuideline`'s decision (scope.ts): it is the only thing that ever
-			// fills a scoped folder, and the flat wording is pinned so an off bank reads as it always did.
 			"When the user establishes conventions, tone/voice rules, architectural decisions, workflow preferences, " +
-				"or any reusable guidance — immediately store it " + captureGuideline(activeScope.name) +
+				"or any reusable guidance — immediately store it as a knowledge file. Follow the filing guidance for the current turn; otherwise use knowledge/<name>.md. " +
 				"Don't wait to be asked. Knowledge files are for things that should survive beyond today. " +
 				"If you'd need to re-derive it in a future session, it belongs in knowledge/.",
 			"Write bank files with memory_update, not the harness file tools: it creates a missing file, and its " +
@@ -1430,7 +1573,7 @@ export default function (pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params) {
 			const limit = params.limit ?? 5;
-			const { results, semantic } = await searchBank(params.query, limit);
+			const { results, semantic, projectLine } = await searchBank(params.query, limit);
 
 			// Five weak notes read as five answers. Injection already refuses them; with
 			// `retrieval.toolFloor` on, so does this answer. Rank one is judged with the rest.
@@ -1462,6 +1605,9 @@ export default function (pi: ExtensionAPI) {
 				top: (floored?.empty ? floored.dropped.slice(0, 3).map((d) => ({ f: d.path, s: Math.round(d.score) }))
 					: visible.slice(0, 3).map((r) => ({ f: r.path, s: Math.round(r.score) }))),
 				sem: semantic.used ? "used" : semantic.tried ? (semantic.reason ?? "no hits") : "off",
+				// Which project this answer was ranked for, and the directory that said so: the scope
+				// question is "did the right notes win", and neither half is answerable without both.
+				...(projectLine ? { sc: activeScope.name, sc_at: activeScope.at } : {}),
 			});
 
 			if (results.length === 0) {
@@ -1496,11 +1642,12 @@ export default function (pi: ExtensionAPI) {
 
 			const caveatLine = caveatText(caveat);
 			return toolResult(
-				`Found ${visible.length} results for "${params.query}":${floored?.note ? `\n\n${floored.note}` : ""}\n\n${formatted}${caveatLine ? `\n\n${caveatLine}` : ""}`,
+				`Found ${visible.length} results for "${params.query}":${floored?.note ? `\n\n${floored.note}` : ""}\n\n${formatted}${caveatLine ? `\n\n${caveatLine}` : ""}${projectLine ? `\n\n${projectLine}` : ""}`,
 				{
 					query: params.query, results: visible, semantic,
 					...(floored ? { dropped: floored.dropped } : {}),
 					...(caveat ? { caveat } : {}),
+					...(activeScope.mode === "off" ? {} : { project: { name: activeScope.name, source: activeScope.source, at: activeScope.at, line: projectLine } }),
 				},
 			);
 		},
@@ -1558,7 +1705,9 @@ export default function (pi: ExtensionAPI) {
 		"  /memory help                     Show this command list",
 		"  /memory doctor                   Check bank health",
 		"  /memory refresh                  Rebuild the search index",
-		"  /memory scope                    Show detected scope and eligible folders",
+		"  /memory scope                    Show the project found here and what each knowledge folder is worth",
+		"  /memory project here [name]      Say this directory is a project, once, when nothing declares it",
+		"  /memory project forget <id>      Drop a learned project id",
 		"  /memory revisions [file]         List local recovery snapshots",
 		"  /memory restore <file> <id>      Restore explicitly, backing up current text",
 		"  /memory config [key [value]]     View or set injection and policy settings",
@@ -1725,7 +1874,64 @@ export default function (pi: ExtensionAPI) {
 
 			if (trimmed === "scope") {
 				syncScope(ctx.cwd ?? process.cwd());
-				ctx.ui.notify([describeScope(activeScope), ...(scopeDrift ? [`\u26a0 ${scopeDrift}`] : []), ...scopeFolders(scanMarkdownFiles(KNOWLEDGE_DIR, MEMORY_ROOT).map((f) => f.id), activeScope), "Override with /memory config scope.name <folder>; scope.mode is off | auto | explicit. Core/history and flat/shared knowledge remain global; this is not a privacy wall."].join("\n"), "info");
+				const files = scanMarkdownFiles(KNOWLEDGE_DIR, MEMORY_ROOT).map((f) => f.id);
+				const learned = Object.entries(sightings()).map(([id, at]) => `  learned: ${id} → ${at}`);
+				ctx.ui.notify([
+					describeScope(activeScope),
+					...(scopeDrift ? [`\u26a0 ${scopeDrift}`] : []),
+					...scopeFolders(files, activeScope),
+					...learned.slice(0, 6),
+					activeScope.mode === "off"
+						? "scope.mode is off: notes from every project compete on their own score. Turn it on with /memory config scope.mode on — the project is found from the directory, notes from another project rank lower, and nothing is hidden."
+						: activeScope.name
+							? "Notes from another project rank lower here and are never hidden; a question that names a project is answered from it. Flat and shared knowledge stays global. Switch: /memory config scope.mode off."
+							: "Nothing here can be claimed as a project — the home directory and temporary trees are refused. Every knowledge note competes on its own score, and a new note is filed flat. If this really is a project: /memory config scope.name <id>, or map its directory with scope.roots.",
+					"Core and history keep their own rules; this is not a privacy wall.",
+				].join("\n"), "info");
+				return;
+			}
+			if (trimmed === "project" || trimmed.startsWith("project ")) {
+				const args = trimmed.slice(7).trim().split(/\s+/).filter(Boolean);
+				const known = sightings();
+				if (args.length === 0) {
+					const shown = Object.entries(known).map(([id, at]) => `  ${id} → ${at}`);
+					ctx.ui.notify([
+						describeScope(activeScope),
+						...shown.slice(0, 20),
+						...(shown.length > 20 ? [`and ${shown.length - 20} more`] : []),
+						"A directory is a project when it has a .git, an AGENTS.md or CLAUDE.md, a build file, a path in core/activeProjects.md, or an entry here.",
+						"/memory project here [name] adds this directory. /memory project forget <id> drops an entry — a path written in core/activeProjects.md stays declared until that line changes.",
+					].join("\n"), "info");
+					return;
+				}
+				if (args[0] === "here") {
+					const dir = realDirectory(ctx.cwd ?? process.cwd());
+					if (!dir) { ctx.ui.notify("This directory cannot be read, so it cannot be declared a project.", "error"); return; }
+					// Refuse here what detection refuses on every prompt. Recording a sighting the resolver will
+					// not honour would leave this command saying "Remembered" about a directory that stays
+					// unclaimed, which is a note filed where nothing reads it back.
+					const refusal = projectDirRefusal(dir, realDirectory(os.homedir()) ?? os.homedir(), tmpRoots());
+					if (refusal) { ctx.ui.notify(`${dir} is ${refusal}, so it cannot be a project. Nothing was recorded; run this from the project's own directory.`, "error"); return; }
+					const wanted = args[1];
+					if (wanted !== undefined && !validScopeName(wanted)) { ctx.ui.notify(`"${wanted}" is not a usable folder name (no slash, control characters, ".", ".." or "shared").`, "error"); return; }
+					const id = wanted ?? assignId(path.basename(dir), dir, known);
+					if (!id) { ctx.ui.notify("This directory's name cannot become a folder name; pass one: /memory project here <name>.", "error"); return; }
+					recordSighting(id, dir);
+					syncScope(dir);
+					ctx.ui.notify(settings.scope.mode === "off"
+						? `Remembered ${dir} as project "${id}" — knowledge/${id}/. scope.mode is off, so nothing ranks differently yet: /memory config scope.mode on.`
+						: `${dir} is project "${id}" — new project-only notes go to knowledge/${id}/, and its notes rank above other projects' here.`, "info");
+					return;
+				}
+				if (args[0] === "forget") {
+					const id = args[1];
+					if (!id) { ctx.ui.notify("Usage: /memory project forget <id>", "error"); return; }
+					if (!dropSighting(id)) { ctx.ui.notify(`No learned project "${id}". A name written in core/activeProjects.md is not a learned entry — edit that file instead.`, "error"); return; }
+					syncScope(ctx.cwd ?? process.cwd());
+					ctx.ui.notify(`Dropped the learned project "${id}". Its notes stay where they are: knowledge/${id}/ still holds them and search still finds them.`, "info");
+					return;
+				}
+				ctx.ui.notify("Usage: /memory project | project here [name] | project forget <id>", "error");
 				return;
 			}
 			if (trimmed === "revisions" || trimmed.startsWith("revisions ")) {
@@ -1777,8 +1983,8 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 
-				const [key, ...rest] = configArgs.split(/\s+/);
-				const value = rest.join(" ") as Frequency;
+				const key = configArgs.split(/\s+/, 1)[0];
+				const value = configArgs.slice(key.length).trimStart() as Frequency;
 				if (SETTING_SPECS.some((spec) => spec.key === key)) {
 					if (!value) { ctx.ui.notify(settingsLines(settings).find((line) => line.trimStart().startsWith(key + " ="))!, "info"); return; }
 					try {

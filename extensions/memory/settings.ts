@@ -1,7 +1,7 @@
 /** Validated optional policies. Defaults do not silently enable experimental tuning. */
 import { DEFAULT_RETRIEVAL, type RetrievalConfig } from "./retrieval.js";
 import { DEFAULT_MAINTENANCE, type MaintenanceConfig } from "./maintenance.js";
-import { DEFAULT_SCOPE, validScopeName, type ScopeConfig } from "./scope.js";
+import { DEFAULT_SCOPE, validScopeName, validScopeRoots, type ScopeConfig } from "./scope.js";
 import { DEFAULT_REVISIONS, type RevisionConfig } from "./revisions.js";
 import { DEFAULT_GATE_LIMITS, type GateLimits } from "./writeGates.js";
 import { DEFAULT_SEARCH, type SearchConfig } from "./semantic.js";
@@ -18,8 +18,9 @@ export const SETTING_SPECS: Spec[] = [
 	{ key: "maintenance.historyMaxDays", valid: (v) => number(0, 36500)(v) && Number.isInteger(v), hint: "integer days 0..36500 (0 = all ages)" },
 	{ key: "maintenance.carryForwardWarnDays", valid: (v) => number(1, 36500)(v) && Number.isInteger(v), hint: "integer days 1..36500" },
 	{ key: "maintenance.review", valid: (v) => v === "off" || v === "report", hint: "off | report (local weekly memory review)" },
-	{ key: "scope.mode", valid: (v) => v === "off" || v === "auto" || v === "explicit", hint: "off | auto | explicit" },
-	{ key: "scope.name", valid: (v) => typeof v === "string" && (v === "" || validScopeName(v)), hint: "one folder name (not shared, '.', '..', slash or control characters); empty clears override" },
+	{ key: "scope.mode", valid: (v) => typeof v === "string" && ["off", "on", "auto", "explicit", "mapped"].includes(v as string), hint: "on | off (on: the project is found from the directory, notes from another project rank lower, nothing is hidden)" },
+	{ key: "scope.roots", valid: validScopeRoots, hint: 'override only — JSON object mapping absolute directories to knowledge folder IDs, e.g. {"/work/app":"app"}; needed for no project that has a .git, an AGENTS.md or a build file' },
+	{ key: "scope.name", valid: (v) => typeof v === "string" && (v === "" || validScopeName(v)), hint: "override only — force one folder name whatever the directory is (not shared, '.', '..', slash or control characters); empty clears it" },
 	{ key: "revisions.enabled", valid: (v) => typeof v === "boolean", hint: "true | false" },
 	{ key: "revisions.maxPerFile", valid: (v) => number(1, 100)(v) && Number.isInteger(v), hint: "integer 1..100" },
 	{ key: "revisions.maxTotalBytes", valid: (v) => number(65536, 1024 * 1024 * 1024)(v) && Number.isInteger(v), hint: "integer bytes 65536..1073741824" },
@@ -52,5 +53,9 @@ export function changeSetting(current: RuntimeSettings, key: string, text: strin
 	return next;
 }
 export function settingsLines(settings: RuntimeSettings): string[] {
-	return SETTING_SPECS.map(({ key }) => { const [section, name] = key.split("."); return `  ${key} = ${String((settings as any)[section][name])}`; });
+	return SETTING_SPECS.map(({ key }) => {
+		const [section, name] = key.split(".");
+		const value = key === "scope.roots" ? JSON.stringify(settings.scope.roots ?? {}) : String((settings as any)[section][name]);
+		return `  ${key} = ${value}`;
+	});
 }

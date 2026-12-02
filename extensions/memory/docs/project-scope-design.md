@@ -1,35 +1,147 @@
 # Design: project scope for knowledge files
 
-Status: **built opt-in on 2026-11-08, default `scope.mode = off`.** Measured 2026-10-27 against
-the corpus in `injection-eval.test.ts`; numbers below are from that run. Shipped as `scope.ts`
-plus the injector's `pathReason`, and the warnings below still hold: it removes other projects'
-files and nothing else.
+Status: **one switch (`scope.mode: off | on`) with automatic project identity, default `on`,
+from 2026-12-02.** The owner's rule: "at most on and off ... pi + the memory extension should be
+smart enough to map a scoped project when needed and know when to retrieve from one project or
+from all knowledge." The
+2026-11-08 build (four modes, hard filter, basename-or-`scope.name` identity) is the section
+below and stays as the record of what was measured then. Read "Revision 2026-12-02" first.
 
-What shipped as designed: path-derived eligibility (`knowledge/shared/`, flat `knowledge/*.md`
-global; `knowledge/<scope>/` scoped), detection order `scope.name` → nearest `.git` (directory
-*or* worktree file) → `cwd` basename, `explicit` never guessing, the injection-filters /
-search-labels asymmetry, `/memory scope`, and doctor reporting scope, detection source and
-non-eligible folders.
+## Revision 2026-12-02: one switch, identity from a path, rank instead of filter
+
+The owner's objection to the 2026-11-08 build: four modes and a JSON map are setup work, and
+setup work is a feature that is not on. "A project is a place (path)" — Git is not required and
+the folder name alone does not identify it, because `…/web/mouse-trap` and `…/mobile/mouse-trap`
+are two projects with one name. Three requirements, from the same conversation:
+
+1. associate a project automatically when there is something project-specific to remember;
+2. let the *question* decide which projects to read, with the directory as the default only;
+3. keep the reliability machinery automatic — and do not let "automatic" mean "switch on an
+   experiment": a weak match does not prove the bank holds no decision.
+
+### The switch
+
+| `scope.mode` | Behaviour |
+|---|---|
+| `off` | Nothing scope-related is injected; the block is byte-identical to a bank that has no scope code. |
+| `on` | Project identity is resolved from the directory, notes are filed into `knowledge/<id>/`, and rank follows the project. Nothing is hidden. |
+
+`auto`, `explicit` and `mapped` are read as `on` so an existing config keeps working, and
+`/memory scope` names the value it replaced. `scope.name` and `scope.roots` stop being setup and
+become overrides: a name forces the id, `scope.roots` forces directory→id pairs and wins over
+detection. `/memory project here [name]` and `/memory project forget <id>` write the same
+learned map the extension maintains, for the one case no rule can decide (below).
+
+### Identity: what makes a directory a project
+
+`detectProject(cwd, home, tmpRoots, learnedMap, declaredRoots, overrides)` — pure over an
+injected `isDirectory`/`entries` probe. Walk up from the resolved cwd and stop at the first
+directory that is a root, where a root is one of, in this order:
+
+| Source | Rule |
+|---|---|
+| `override` | A directory in `scope.roots`; most specific wins; two ids for one resolved root leaves it unresolved. |
+| `name` | `scope.name` set: that id, whatever the directory is. |
+| `git` | Contains `.git` (directory or worktree file). |
+| `marker` | Contains a file that says *this is a project*: `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.pi-project`, or a build manifest (`package.json`, `pyproject.toml`, `setup.py`, `Cargo.toml`, `go.mod`, `CMakeLists.txt`, `Makefile`, `meson.build`, `pom.xml`, `build.gradle`, `Gemfile`, `composer.json`, `*.sln`, `*.xcodeproj`). |
+| `declared` | The directory appears as a path in `core/activeProjects.md` — the list the owner already keeps for another purpose. |
+| `learned` | The directory is in `.scope-paths.json`, because it resolved as a project earlier. |
+| `fallback` | Nothing above matched and the directory is not refused: the first directory the walk reached claims itself. |
+
+Never a root: `$HOME`, `/`, and any directory at or under a temp root (`/tmp`, `/private/tmp`,
+`/var/folders`, `$TMPDIR`). A root must exist and be a directory.
+
+**A project is a place, so a directory that is not refused claims itself.** A project needs no
+Git repository and no marker file; a tree with nothing to read is still somewhere the owner works.
+The refusal list is what keeps the guess out of the places that are not projects: the bank's own
+home, temporary trees, the filesystem root. Those produce **no claim**: every knowledge folder
+competes on its own score, filing guidance says the flat path, nothing is hidden, and
+`/memory scope` says which directory was refused. This replaces the 2026-11-08 "fail closed for
+project folders", which the 2026-12-01 log measurement showed is the wrong failure — a session
+started in `$HOME` or `/tmp` had every project folder withheld by a scope named `rodrigolazoti`
+or `tmp`.
+
+The id is the basename with leading dots stripped (a dot folder is invisible to the index, so
+`~/.emacs.d` files flat). When another directory already holds that id, the parent basenames are
+prepended one at a time (`web-mouse-trap`), then a numeric suffix. The learned map is the
+authority and never re-assigns an id a directory already has, so a second checkout of one
+project keeps sharing the first one's id — which is what a second checkout needs.
+
+### Retrieval: rank, never hide
+
+The 2026-10-27 table above is the reason: the hard filter "removes files from other projects and
+nothing else", and the 2026-12-01 log measurement found 6 % of injected notes from another
+project against a 3-file knowledge budget — so the lever is *which three win*, not which are
+allowed to compete. A weight multiplies the BM25 score after `MiniSearch` returns it (BM25
+statistics are untouched, so every recorded score in the bank stays comparable — the rejected
+per-scope corpora would have changed them).
+
+| Candidate note | Factor |
+|---|---|
+| Flat `knowledge/*.md`, `knowledge/shared/`, core, history | 1 |
+| `knowledge/<active>/` | 1 |
+| `knowledge/<other project>/` | `FOREIGN_PROJECT_WEIGHT` (0.6) |
+| Any note whose project the *question* names | 1, and the active project takes the penalty instead |
+
+Applied in both places that rank knowledge — automatic injection (`selectContext` →
+`searchForContext`'s `weight`) and `memory_search` (before fusion) — and reported: the tool
+result names the project, the directory it came from, and how many notes were ranked down. A
+note the question names is never ranked below one it does not. `memory_search` still searches
+the whole bank, exactly as documented since 2026-11-08.
+
+**The limit of guessing from a path** is where inside a project the session started. A marker
+halfway up the tree is the only thing that fixes the boundary, so a bare tree claims the
+*deepest* directory the walk touched: `/work/p/src` is `src`, not `p`. The alternative — the
+outermost bare directory — would merge every project under `~/Projects` into one folder, which
+is the worse failure because it is silent. `scope.test.ts` pins the choice, and
+`/memory project here <id>` overrides it for the folder the owner actually means. Same-name
+siblings are separate projects by the same rule (`web-mouse-trap`, `mobile-mouse-trap`), which is
+what the 2026-12-02 requirement asked for; a bare tree with nothing to read
+(`~/Projects/Desktop/C++/JogoForca`, a 2005 VCL tree) is claimed by its own basename instead of
+waiting for a command.
+
+### What this does not claim
+
+No claim is made that this improves reliability, cost, or the truth of what gets injected. It
+changes which note wins a slot and where a new note is filed. The frozen scope corpus measures
+the cost: eight cases, same document names in different project folders, required recall 10/10
+and relevant slots 15/20 — one foreign note reaches a slot in each two-project case, which is what
+ranking instead of excluding buys and costs (`npm run eval`, and `evaluation.test.ts` keeps the
+labels). What it has *not* been measured against is the owner's bank: `scope.mode` is now `on`,
+but the bank holds no per-project folders, so nothing is foreign yet and injection behaves as it
+did. The gain there depends on notes being filed into `knowledge/<id>/`, which the per-prompt
+filing guidance asks for; `npm run eval` and `/memory log` are how a later session sees whether
+it is working.
+
+What shipped as designed from the 2026-11-08 build: path-derived eligibility (`knowledge/shared/`
+and flat `knowledge/*.md` global; `knowledge/<id>/` per project), `/memory scope`, and doctor
+reporting the claim, its evidence and the folders that are foreign here.
 
 What differs from the sketch, and why:
 
 - The scope line goes in the injected header only when the mode is not `off`, so a bank that
   never enables scoping keeps byte-identical model context (asserted in `handlers.test.ts`).
-- Eligibility is applied **before** the top-three candidate cut and before the history
-  score reference (`MemoryIndex.searchForContext`'s `filter`), not after ranking. Filtering
-  afterwards let an ineligible file occupy a slot and raise the bar a wanted history file had
-  to clear; `scope.test.ts` pins both.
-- An unresolved explicit scope fails closed for project folders rather than falling back to
-  "inject everything", and the reason is a warning in doctor, not silence.
+- **Retrieval ranks instead of filtering.** `fileScope(path)` still answers "which project is this
+  note in" and is now used twice in `search.ts`: once as a pre-filter (the retired modes could
+  still be given a `scope` argument), once as the weight. A hard filter was removed after the
+  2026-12-02 review found it was still running against a *resolved* scope too, so notes were
+  excluded from a prompt whenever any project was claimed — the opposite of the rule above.
+  `scope.test.ts` proves a foreign note still reaches a slot and `handlers.test.ts` proves every
+  folder stays listed in `/memory scope`.
+- A directory claims itself rather than waiting for a command, so filing works on the first prompt
+  in a directory nobody has mapped. `/memory project here <id>` is an override for the boundary
+  case above, and refuses what detection refuses: the command now takes the same home/temporary
+  guard, so it can no longer record a sighting nobody honours.
 - Scope is recomputed per prompt from `ctx.cwd`, not only at `session_start`: one process can
   serve prompts whose session cwd differs, and a scope cached at startup would be wrong there.
 - Rejected-alternatives table stands unchanged, including per-scope corpora (filter after
   scoring, so recorded scores and thresholds stay valid).
 
-Evidence: `scope.test.ts` (predicates, detection, ranking position), `handlers.test.ts` (real
-injection header, cross-project exclusion, search labels, unresolved-scope fail-closed,
-byte-compatibility when off), `fixtures/retrieval/scope-corpus.json` through the shipped handler
-under both retrieval policies (strict), and `/memory scope`/`doctor` output.
+Evidence: `scope.test.ts` (predicates, detection order including `fallback`, refusal list,
+ranking position and named-project rank), `handlers.test.ts` (real injection header, foreign notes
+still reachable, search labels, the one-scope-switch default, byte-compatibility when off,
+`/memory project here` refusing a temp tree), `fixtures/retrieval/scope-corpus.json` through the
+shipped handler under both retrieval policies (strict), and `/memory scope`/`doctor` output.
 
 ## Problem
 
@@ -149,5 +261,9 @@ two zero-code levers are `PI_MEMORY_DIR` for a hard wall and better alias discip
 noise in every run above came from common words in alias lists, which is a writing problem.
 
 ## Source
+- Rodrigo + AI, 2026-12-02, revision above: the owner asked for "at most on and off", for
+  automatic project association, and for the question to decide the read scope; a project is a
+  path, not a Git repository. Weights are a starting point, not a tuned value, and are pinned as
+  constants so a measurement can change one number.
 - Rodrigo + AI, 2026-10-27, design requested in the pi-memory3 session; tables from a
   simulation over the `injection-eval.test.ts` corpus (scratch test, since deleted).

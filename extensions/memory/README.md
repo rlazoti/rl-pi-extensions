@@ -34,7 +34,7 @@ Gives pi a personal memory bank that persists across sessions.
 - `/memory` or `/memory status` — bank status and the command list
 - `/memory help` — show all subcommands and their options
 - `/memory refresh` — rebuild the search index after external or cross-session edits, without restarting (and start a semantic index refresh when qmd is in use)
-- `/memory scope` — show the detected project scope and which knowledge folders are eligible here
+- `/memory scope` — show the project claimed for this directory, where the claim came from, and which knowledge folders are local, foreign, or global here
 - `/memory revisions [file]` — list bounded local recovery snapshots taken by managed writes
 - `/memory restore <file> <id>` — restore one snapshot, backing up the current text first
 - `/memory doctor` — health checks: knowledge gone stale, a file too big to inject whole, two files that look like the same topic, a daily file rollover can't date, a daily file dated in a future day, the index out of step with disk, and what the every-turn core files cost per prompt
@@ -352,55 +352,55 @@ Each content type takes `every-turn`, `first-turn` (only the first prompt of a s
 
 An unparseable config.json falls back to the defaults silently; `/memory doctor` is what tells you it happened.
 
-#### Optional project scope
+#### Project scope
 
-```text
-/memory config scope.mode auto      # off (default) | auto | explicit
-/memory config scope.name my-app    # override the guess; "" clears it
-```
+One switch: `scope.mode` is `on` (the default) or `off`. On, the extension finds the project from the directory:
 
-Eligibility is derived from the path at read time, never stored: `knowledge/shared/` and flat `knowledge/*.md` stay global, `knowledge/<scope>/` is injectable only in that scope. The scope comes from `ctx.cwd` at the nearest `.git` (directory or worktree file), else the `cwd` basename — and the fallback is the common case, not the exotic one: **a project need not be a git repo**, and measured on one bank's 50 recorded working directories 28 had no `.git` ancestor at all, including its two busiest (`$HOME`, `/private/tmp`). Inside a repo any subdirectory names the repo's scope; in a plain directory each level names its own. `scope.name` wins, and `scope.mode explicit` refuses to guess. Because it is a guess, it is printed in the injected header, in `/memory status`, in `/memory scope` and in `/memory doctor`, and an unresolved explicit scope fails closed for project folders (flat/shared still work) rather than injecting everything.
+1. `scope.name`, when set; else
+2. the most specific directory in `scope.roots` that contains the session directory; else, walking up from the session
+   directory:
+3. a path the owner wrote in `core/activeProjects.md`, then a `.git` directory, then a file that declares a project
+   (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.pi-project`, `package.json`, `pyproject.toml`, `Cargo.toml`, …), then a
+   directory already recorded in `.scope-paths.json`;
+4. else the first directory that is none of the refused ones — a bare directory claims itself;
+5. else nothing. The home directory, a temporary tree and the filesystem root are never a project.
 
-**A scope only exists if something writes into it.** Eligibility is derived from the path, and no tool moves a
-note, so the capture guidance in the injected block names the scoped path while a scope is active —
-*project-only notes in `knowledge/<scope>/<name>.md`, anything another project could use flat in
-`knowledge/<name>.md`* — and says the flat sentence, byte-identical to before, when the mode is off. Existing notes
-are never relocated: turning scope on mid-stream is a decision about where *future* notes go, plus a manual move of
-the ones you want scoped. Two traps in that move, both from the code: the folder name has to equal the directory
-basename the scope is detected from, case-sensitively (`PencilSprig`, not `pencilsprig`, and renaming the directory
-orphans the folder — `doctor` reports the orphan), and a dot-named project directory (`~/.emacs.d`) cannot host a
-scope folder at all, because dot-directories are what the index skips — a note under `knowledge/.emacs.d/` leaves
-**search** as well as injection, which is how `.retired/` stays invisible.
+**A project is a place.** It needs no Git repository, and two directories with the same basename get separate folders
+(`web-mouse-trap`, `mobile-mouse-trap`). A project that grows a `.git` or an `AGENTS.md` later keeps its folder, because
+the name comes from the basename the walk reached, not from what it found. The limit of guessing from a path: a
+subdirectory with nothing in it claims itself, so `/work/p/src` is `src`. Say which folder you mean with
+`/memory project here <id>`, and drop one with `/memory project forget <id>`. `/memory scope` prints the name, the
+evidence that produced it, and the directory it was read from.
 
-**Folders can exist before the mode does, so the move and the enable are separate steps.** With `scope.mode: off`,
-`scopeReason` returns null for every path and the index walks non-dot subdirectories (`scanMarkdownFiles`, depth 5),
-so a note under `knowledge/<scope>/` still injects and still searches exactly as it did flat. Measured 2026-12-01 on
-a live bank by moving six notes and re-running ten queries through the shipped index: 50 ranked slots, one score
-differing by 1 — and that one was a note whose prose this session had just edited, not a path effect. Turning the mode
-on later is then a config line, revertible, and testable against a frozen copy first.
+**Rank, not hide.** A note from another project keeps 0.6 of its score; nothing is removed from a prompt, and nothing
+is removed from `memory_search`. A question that names a project is answered from that project whatever directory the
+session started in — `knowledge/<id>/` is read as a name, `knowledge/shared/` is read as prose. The rule before this
+one withheld every project folder from a session started in `$HOME` or a temp tree, which lost useful notes silently.
 
-**What scope is actually worth here is a log question, and until 2026-12-01 the log could not answer it.** On one
-bank's 490 inject events, 77 prompts (16 %) carried notes from two or more projects and 83 of 1,319 injected notes
-(6 %) belonged to a project other than the prompt's first — but a row said nothing about where the prompt ran, and
-`sid` is a per-load uuid with no counterpart in the session store, so the split that matters was unanswerable: a
-foreign note inside a project session is something scope excludes, and the same note in a session started from
-`$HOME` or `/tmp` is something scope only hides, silently, because `$HOME` resolves to scope `rodrigolazoti` and
-`/tmp` to `tmp`. `cwd` on the session header and the inject row is what makes that measurable; until enough rows
-carry it, the honest default for `scope.mode` is `off`.
+Filing needs no setup either: each prompt states where a new note goes — `knowledge/<project>/<name>.md` for
+project-only guidance, flat `knowledge/<name>.md` for anything another project could use. No note is moved
+automatically. A bank that has folders but the switch off behaves exactly as an unscoped one, so filing and enabling
+are separate steps.
 
-**A bare basename is not an identity, so the path travels with it.** Every place the scope is printed says where
-the name came from — `scope: PencilSprig (git: /Users/you/Projects/PencilSprig; mode auto)`, or `(cwd: /path)` for a
-non-git project — because two directories with the same basename are one scope, and in that same session history
-`ledger`, `test1` and `todo-list` each merged two unrelated projects. Two checkouts of one project merging is usually
-wanted, and no rule can tell those two cases apart, so the bank records the last directory seen per scope name in
-`.scope-paths.json` (a dot-file, so the index skips it) and the first prompt that meets a known name from a different
-directory carries `scope "x" was last used from … and is now … — knowledge/x/ serves both`, naming the fix
-(`scope.name`). Shown once per relocation rather than every prompt; `doctor` repeats it while it stands. Working rule:
-scope a project only when its directory name is unique among the directories you start Pi in — never `repo`, `tmp`, `test1`.
+`scope.mode off` returns the injected block to what it was before any of this existed: every note competes on its own
+score, and no line about scope appears. `/memory config scope.roots` and `scope.name` remain as overrides. A config
+that still names a retired mode (`auto`, `explicit`, `mapped`) simply means `on`; nothing is asked of the owner.
 
-The asymmetry is deliberate: **injection** filters by scope, **`memory_search`** does not — it labels each hit `project:<name>` or `global`, because an asked question must stay answerable across projects or the agent writes a duplicate. `doctor` lists folder counts and marks scopes not eligible here, so a renamed project directory is visible instead of silently orphaned.
+One name, two directories — the case no path rule can decide — is reported once per session, naming both directories
+and the command that separates them. The bank records the last directory seen per folder name in `.scope-paths.json`
+(a dot-file, so the index skips it). In earlier session history `ledger`, `test1` and `todo-list` each merged two
+unrelated projects that way, which is why the directory travels with the name on every line that prints it.
 
-This is not a privacy wall and not a shadowing rule: a narrower note is not a more correct note, so nothing is hidden from search or given authority. For a real wall, use separate `PI_MEMORY_DIR` banks. Measured in the design that preceded it (`docs/project-scope-design.md`), scoping removes other projects' files and nothing else — generic-word noise inside the eligible set is the separate problem the relevance policy addresses.
+Measured on the frozen scope corpus (eight cases, same document names in different project folders): required recall
+10/10, relevant slots 15/20 — one foreign note reaches a slot in each two-project case. That is the cost of ranking
+instead of excluding, and it is the price of a question about the other project staying answerable. Measured on a live
+bank before the change (490 inject events): 16 % of prompts carried notes from two or more projects, and 6 % of
+injected notes belonged to another one; rows without `cwd` could not say whether the prompt ran inside a project at
+all, and `cwd` on the inject row is what made that measurable.
+
+**This is not a privacy wall and not an authority rule.** A narrower note is not a more correct note. For a real wall,
+use separate `PI_MEMORY_DIR` banks. Generic-word noise inside the eligible set is the other problem, and the relevance
+policy is what addresses it (`docs/project-scope-design.md` holds the measurements and the design history).
 
 #### Write gates on `core/dailyContext.md`
 

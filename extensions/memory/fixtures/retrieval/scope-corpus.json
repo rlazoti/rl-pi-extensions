@@ -1,19 +1,20 @@
 {
   "schemaVersion": 1,
   "provenance": {
-    "author": "Assistant, 2026-11-08; synthetic scope collision snapshots",
+    "author": "Assistant, 2026-12-02; synthetic scope collision snapshots",
     "reviewedBy": null,
-    "status": "provisional; not owner-reviewed ground truth"
+    "status": "provisional; not owner-reviewed ground truth",
+    "contract": "Project scope ranks, it does not exclude: notes from another project stay injectable and lose rank, and a question that names a project reads from it. Labels therefore assert rank (first, above) as well as presence. Before this, the same file asserted that a foreign note was absent and that an unresolved scope injected no project note at all."
   },
   "files": {
-    "knowledge/flat.md": "# Nebula deployment procedure (nebula, deployment, procedure)\n\nAll Nebula deployments check health after release.\n",
+    "knowledge/flat.md": "# Nebula deployment notes\n\nAll Nebula deployments check health after release.\n",
     "knowledge/shared/operations.md": "# Nebula operations common (nebula, operations, common)\n\nAll operators verify the active account before making changes.\n",
     "knowledge/alpha/procedure.md": "# Nebula Alpha deployment procedure (nebula, alpha, deployment, procedure)\n\nAlpha deploys to the development cluster first.\n",
     "knowledge/beta/procedure.md": "# Nebula Beta deployment procedure (nebula, beta, deployment, procedure)\n\nBeta deploys only after the approval gate.\n"
   },
   "cases": [
     {
-      "id": "alpha-eligible",
+      "id": "alpha-first",
       "prompt": "Nebula deployment procedure",
       "must": [
         "knowledge/alpha/procedure.md",
@@ -24,15 +25,22 @@
         "knowledge/flat.md",
         "knowledge/shared/operations.md"
       ],
+      "first": "knowledge/alpha/procedure.md",
+      "above": [
+        [
+          "knowledge/alpha/procedure.md",
+          "knowledge/beta/procedure.md"
+        ]
+      ],
       "config": {
         "scope": {
-          "mode": "explicit",
+          "mode": "on",
           "name": "alpha"
         }
       }
     },
     {
-      "id": "beta-eligible",
+      "id": "beta-first",
       "prompt": "Nebula deployment procedure",
       "must": [
         "knowledge/beta/procedure.md",
@@ -43,9 +51,16 @@
         "knowledge/flat.md",
         "knowledge/shared/operations.md"
       ],
+      "first": "knowledge/beta/procedure.md",
+      "above": [
+        [
+          "knowledge/beta/procedure.md",
+          "knowledge/alpha/procedure.md"
+        ]
+      ],
       "config": {
         "scope": {
-          "mode": "explicit",
+          "mode": "on",
           "name": "beta"
         }
       }
@@ -61,9 +76,10 @@
         "knowledge/alpha/procedure.md",
         "knowledge/flat.md"
       ],
+      "first": "knowledge/shared/operations.md",
       "config": {
         "scope": {
-          "mode": "explicit",
+          "mode": "on",
           "name": "alpha"
         }
       }
@@ -79,29 +95,30 @@
         "knowledge/beta/procedure.md",
         "knowledge/flat.md"
       ],
+      "first": "knowledge/shared/operations.md",
       "config": {
         "scope": {
-          "mode": "explicit",
+          "mode": "on",
           "name": "beta"
         }
       }
     },
     {
-      "id": "unresolved-explicit",
+      "id": "no-name-no-rank",
       "prompt": "Nebula operations common procedure",
       "must": [
         "knowledge/shared/operations.md"
       ],
-      "config": {
-        "scope": {
-          "mode": "explicit",
-          "name": ""
-        }
-      },
       "relevant": [
         "knowledge/shared/operations.md",
         "knowledge/flat.md"
-      ]
+      ],
+      "config": {
+        "scope": {
+          "mode": "on",
+          "name": ""
+        }
+      }
     },
     {
       "id": "off-backcompat",
@@ -116,13 +133,34 @@
       }
     },
     {
-      "id": "no-cross-project-injection",
+      "id": "foreign-note-still-injects",
       "prompt": "Beta",
-      "must": [],
-      "none": true,
+      "must": [
+        "knowledge/beta/procedure.md"
+      ],
+      "note": "Asking about another project inside project alpha. Rank, not exclusion: Beta's note is the only one that matches the word, so it is injected even though it lost rank.",
       "config": {
         "scope": {
-          "mode": "explicit",
+          "mode": "on",
+          "name": "alpha"
+        }
+      }
+    },
+    {
+      "id": "project-named-in-query-reads-it",
+      "prompt": "Nebula Beta deployment procedure",
+      "must": [
+        "knowledge/beta/procedure.md"
+      ],
+      "relevant": [
+        "knowledge/beta/procedure.md",
+        "knowledge/flat.md"
+      ],
+      "first": "knowledge/beta/procedure.md",
+      "note": "The question names Beta while the session sits in Alpha. The question wins: Beta's note is ranked first here, which is the compare-and-cross case that a directory alone cannot answer.",
+      "config": {
+        "scope": {
+          "mode": "on",
           "name": "alpha"
         }
       }

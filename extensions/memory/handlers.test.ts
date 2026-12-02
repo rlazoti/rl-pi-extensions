@@ -2700,7 +2700,7 @@ describe("scope eligibility in the real handler", () => {
 	const files = ["knowledge/scope-a/luminary.md", "knowledge/scope-b/luminary.md", "knowledge/scope-flat.md", "knowledge/shared/scope-common.md"];
 	beforeEach(async () => {
 		previousConfig = fs.existsSync(path.join(BANK, "config.json")) ? read("config.json") : "{}";
-		write("config.json", JSON.stringify({ injection: { history: "off" }, scope: { mode: "explicit", name: "scope-a" }, debug: true }));
+		write("config.json", JSON.stringify({ injection: { history: "off" }, scope: { mode: "on", name: "scope-a" }, debug: true }));
 		write(files[0], "# Luminary procedures\n\nAlphaOnly luminary procedure.\n");
 		write(files[1], "# Luminary procedures\n\nBetaOnly luminary procedure.\n");
 		write(files[2], "# Luminary flat\n\nGlobal luminary guidance.\n");
@@ -2708,61 +2708,166 @@ describe("scope eligibility in the real handler", () => {
 		await freshSession();
 	});
 	afterEach(async () => { for (const file of files) fs.rmSync(path.join(BANK, file), { force: true }); write("config.json", previousConfig); await freshSession(); });
-	it("reports a scope name two directories share, once, and names both paths", async () => {
-		// A scope is a bare basename: two checkouts called `widgetkit` are one scope, which is fine for a
-		// second clone of one project and wrong for two projects. The code cannot tell those apart, so the
-		// change of sighting is shown once, with both paths, and not repeated every prompt.
-		write("config.json", JSON.stringify({ scope: { mode: "auto", name: "" } }));
+	it("gives two directories of the same name two projects, so neither files into the other", async () => {
+		// The case a basename cannot answer: `/work/web/mouse-trap` and `/work/mobile/mouse-trap`. The
+		// first sighting keeps the plain name, the second is extended, and each directory files and ranks
+		// under its own id. One id claimed from two directories is the override case, tested below.
+		write("config.json", JSON.stringify({ scope: { mode: "on", name: "" } }));
 		const here = process.cwd();
-		const a = fs.mkdtempSync(path.join(os.tmpdir(), "scope-twin-a-")), b = fs.mkdtempSync(path.join(os.tmpdir(), "scope-twin-b-"));
+		// Under $HOME, which is what a project directory is: the guard refuses a temporary tree, but home
+		// wins when the suite's isolated HOME itself sits inside one. `mkdir -p` because .pi may not exist.
+		const root = fs.mkdtempSync(path.join(os.homedir(), "scope-fixture-"));
+		const a = path.join(root, "web", "widgetkit"), b = path.join(root, "mobile", "widgetkit");
 		try {
-			fs.mkdirSync(path.join(a, "widgetkit")); fs.mkdirSync(path.join(b, "widgetkit"));
-			// macOS reports a chdir'd tmpdir as /private/var, so compare the path the code really saw.
-			const dirA = fs.realpathSync(path.join(a, "widgetkit")), dirB = fs.realpathSync(path.join(b, "widgetkit"));
+			for (const dir of [a, b]) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "AGENTS.md"), "# project\n"); }
+			const dirA = fs.realpathSync(a), dirB = fs.realpathSync(b);
 			process.chdir(dirA); await freshSession();
 			const first = await injectedContent(userEvent("luminary"));
-			expect(first).toContain("scope: widgetkit (cwd:"); expect(first).toContain(dirA);
-			expect(first).not.toContain("serves both");                            // nothing known yet: recorded in silence
+			expect(first).toContain(`project scope: widgetkit (marker: ${dirA})`);
 			process.chdir(dirB); await freshSession();
 			const second = await injectedContent(userEvent("luminary"));
-			expect(second).toContain("serves both"); expect(second).toContain(dirA); expect(second).toContain("scope.name");
+			expect(second).toContain(`(marker: ${dirB})`);
+			const idB = second.match(/project scope: (\S+) \(marker: /)![1];
+			expect(idB).not.toBe("widgetkit"); expect(idB.endsWith("-widgetkit")).toBe(true);
+			// Each one files into its own folder, which is the whole point of separating them.
+			expect(first).toContain("knowledge/widgetkit/<name>.md");
+			expect(second).toContain(`knowledge/${idB}/<name>.md`);
+			// And rank hides nothing: a search from either directory still reaches both projects' notes.
+			const seen = await tools.get("memory_search").execute("twins", { query: "luminary", limit: 20 });
+			expect(seen.details.results.map((r: { path: string }) => r.path).sort())
+				.toEqual([files[0], files[1], files[2], files[3]].sort());
+			const reg = JSON.parse(fs.readFileSync(path.join(BANK, ".scope-paths.json"), "utf8"));
+			expect(reg.widgetkit).toBe(dirA); expect(reg[idB]).toBe(dirB);
+		} finally { process.chdir(here); fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(path.join(BANK, ".scope-paths.json"), { force: true }); }
+	});
+	it("reports one id claimed from two directories, once, and names both paths", async () => {
+		// Only an override puts two directories in one id — `scope.name`, a hand-written `scope.roots`, or
+		// a rename. That is right for a second clone of one project and wrong for two projects, and the
+		// code cannot tell those apart, so the change of sighting is shown once with both paths.
+		write("config.json", JSON.stringify({ scope: { mode: "on", name: "widgetkit" } }));
+		const here = process.cwd();
+		const root = fs.mkdtempSync(path.join(os.homedir(), "scope-twin-"));
+		const a = path.join(root, "checkout-a"), b = path.join(root, "checkout-b");
+		try {
+			for (const dir of [a, b]) fs.mkdirSync(dir, { recursive: true });
+			const dirA = fs.realpathSync(a), dirB = fs.realpathSync(b);
+			process.chdir(dirA); await freshSession();
+			expect(await injectedContent(userEvent("luminary"))).not.toContain("serves both");   // recorded in silence
+			process.chdir(dirB); await freshSession();
+			const second = await injectedContent(userEvent("luminary"));
+			expect(second).toContain("serves both"); expect(second).toContain(dirA); expect(second).toContain("/memory project here");
 			await freshSession();
 			expect(await injectedContent(userEvent("luminary"))).not.toContain("serves both");
 			const seen = JSON.parse(fs.readFileSync(path.join(BANK, ".scope-paths.json"), "utf8"));
-			expect(seen.widgetkit).toBe(dirB);           // one entry per name, newest sighting wins; other names keep their own
-		} finally { process.chdir(here); fs.rmSync(a, { recursive: true, force: true }); fs.rmSync(b, { recursive: true, force: true }); }
+			expect(seen.widgetkit).toBe(dirB);           // one entry per name, newest sighting wins
+		} finally { process.chdir(here); fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(path.join(BANK, ".scope-paths.json"), { force: true }); }
 	});
-	it("injects flat/shared/current-project files, labels explicit cross-project search, and explains exclusions", async () => {
+	it("ranks the current project's notes above another's and hides nothing", async () => {
 		const content = await injectedContent(userEvent("luminary procedure"));
-		expect(content).toContain("scope: scope-a (explicit"); expect(content).toContain("AlphaOnly");
-		expect(content).toContain("Global luminary"); expect(content).toContain("Shared luminary"); expect(content).not.toContain("BetaOnly");
-		expect(notifications.at(-1)?.message).toContain("scope scope-b is outside scope-a");
+		expect(content).toContain("scope-a (name:"); expect(content).toContain("AlphaOnly");
+		expect(content).toContain("Global luminary");
+		// This is where the old contract removed BetaOnly. It no longer does: a note in another folder is
+		// ranked below, so the wrong project's note loses a slot instead of leaving the bank. Three slots
+		// and four candidates means one of them is left out — measured, not assumed.
+		expect(content).toContain("BetaOnly");
+		expect(content.indexOf("AlphaOnly")).toBeLessThan(content.indexOf("BetaOnly"));
+		expect((content.match(/--- knowledge\//g) ?? []).length).toBeLessThanOrEqual(3);
 		const search = await tools.get("memory_search").execute("scope-search", { query: "BetaOnly" });
 		expect(search.content[0].text).toContain("project:scope-b"); expect(search.details.results[0].path).toBe(files[1]);
+		expect(search.details.project).toMatchObject({ name: "scope-a", source: "name" });
+		expect(search.content[0].text).toContain("Project scope-a (name:");
 	});
-	it("reports orphan folders and fails closed when explicit scope has no name", async () => {
+	it("competes on its own score and files flat when nothing declares a project", async () => {
 		await commands.get("memory").handler('config scope.name ""', ctx);
+		// A directory that declares nothing, so the resolver has nothing to claim. The repo this suite
+		// runs from is a Git project, and a temp tree is refused: both would say something else.
+		const here = process.cwd();
+		const neutral = fs.mkdtempSync(path.join(os.tmpdir(), "neutral-"));
+		process.chdir(neutral); await freshSession();
 		const content = await injectedContent(userEvent("luminary"));
-		expect(content).not.toContain("AlphaOnly"); expect(content).not.toContain("BetaOnly"); expect(content).toContain("Global luminary");
-		await commands.get("memory").handler("scope", ctx); expect(notifications.at(-1)?.message).toContain("not injected here");
-		await commands.get("memory").handler("doctor", ctx); expect(notifications.at(-1)?.message).toContain("scope is unresolved");
+		expect(content).toContain("no project claimed"); expect(content).toContain("Global luminary");
+		// Nothing claimed, so nothing is ranked: both projects' notes stay in one pool, and the filing
+		// guidance keeps the flat form an unscoped bank has always been given.
+		expect(content).toContain("AlphaOnly"); expect(content).toContain("BetaOnly");
+		expect(content).toContain("knowledge/<name>.md");
+		await commands.get("memory").handler("scope", ctx);
+		expect(notifications.at(-1)?.message).toContain("can be claimed as a project");
+		// The escape when a refused directory is the one you meant, and not the command that used to be
+		// offered here: it refuses the same directories detection does.
+		expect(notifications.at(-1)?.message).toContain("/memory config scope.name");
+		expect(notifications.at(-1)?.message).not.toContain("/memory project here");
+		await commands.get("memory").handler("doctor", ctx);
+		expect(notifications.at(-1)?.message).not.toContain("scope is unresolved");   // a real state now, not a fault
+		process.chdir(here); await freshSession();
 	});
-	it("renders the capture guideline from the scope module, at load time", async () => {
-		// The guideline is part of the tool registration, so it reflects the config at load: turning scope on
-		// mid-session changes what injection filters but not this sentence until a reload. Pinned, because the
-		// difference between "filtered now" and "told where to write now" is otherwise invisible.
-		const guidelines: string = tools.get("memory_update").promptGuidelines.join("\n");
-		expect(guidelines).toContain("immediately store it " + captureGuideline(null));
-		await commands.get("memory").handler("config scope.mode explicit", ctx);
-		await commands.get("memory").handler("config scope.name scope-a", ctx);
+	it("names a directory that already claimed itself, for reads and filing alike", async () => {
+		const here = process.cwd();
+		// Under the suite's isolated $HOME, so these are project directories and not a temp tree.
+		const root = fs.mkdtempSync(path.join(os.homedir(), "scope-handler-"));
+		const registryExisted = fs.existsSync(path.join(BANK, ".scope-paths.json"));
+		const web = path.join(root, "web  folder", "mouse-trap"), mobile = path.join(root, "mobile", "mouse-trap");
+		for (const dir of [web, mobile]) fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+		write("config.json", JSON.stringify({ injection: { history: "off" }, scope: { mode: "on", name: "" }, debug: true }));
 		await freshSession();
-		expect(await injectedContent(userEvent("luminary"))).toContain("scope: scope-a (explicit");
-		expect(tools.get("memory_update").promptGuidelines.join("\n")).toContain("immediately store it " + captureGuideline(null));
+		try {
+			// A project is a place, so the directory already claims itself — under the basename the walk
+			// reached it by, which here is `src`. Naming it the way the owner thinks of it is what the
+			// command is for now that nothing has to be recognised first.
+			process.chdir(path.join(web, "src")); await freshSession();
+			const bare = await injectedContent(userEvent("luminary procedure"));
+			expect(bare).toContain(`project scope: src (`); expect(bare).toContain(fs.realpathSync(path.join(web, "src")));
+			expect(bare).not.toContain("knowledge/scope-a/<name>");
+			// The command refuses what detection refuses, instead of recording a sighting nobody honours.
+			process.chdir(fs.mkdtempSync(path.join(os.tmpdir(), "throwaway-")));
+			await commands.get("memory").handler("project here throwaway", ctx);
+			expect(notifications.at(-1)?.level).toBe("error");
+			expect(notifications.at(-1)?.message).toContain("cannot be a project");
+			process.chdir(path.join(web, "src"));
+			await commands.get("memory").handler("project here scope-a", ctx);
+			expect(notifications.at(-1)?.message).toContain("knowledge/scope-a/");
+			const a = await injectedContent(userEvent("luminary procedure"));
+			expect(a).toContain("knowledge/scope-a/<name>.md"); expect(a).toContain("AlphaOnly");
+			expect(a).toContain(`learned: ${fs.realpathSync(web)}`);   // the id belongs to the project, not to src
+			// The sibling checkout is a different project by the same rule, and neither one's notes are
+			// hidden from the other: rank moves them, nothing removes them.
+			process.chdir(path.join(mobile, "src")); await freshSession();
+			await commands.get("memory").handler("project here scope-b", ctx);
+			const b = await injectedContent(userEvent("luminary procedure"));
+			expect(b).toContain("knowledge/scope-b/<name>.md"); expect(b).toContain("BetaOnly");
+			const search = await tools.get("memory_search").execute("learned-search", { query: "AlphaOnly" });
+			expect(search.details.results[0].path).toBe(files[0]);
+			expect(search.details.project).toMatchObject({ name: "scope-b", source: "learned" });
+			// Dropping the name does not un-claim the directory: it falls back to what the walk sees.
+			await commands.get("memory").handler("project forget scope-a", ctx);
+			expect(notifications.at(-1)?.message).toContain("Dropped the learned project");
+			process.chdir(path.join(web, "src")); await freshSession();
+			expect(await injectedContent(userEvent("luminary procedure"))).toContain("project scope: src");
+			expect(fs.existsSync(path.join(BANK, ".scope-paths.json"))).toBe(registryExisted);   // emptied, then removed
+		} finally {
+			process.chdir(here);
+			fs.rmSync(root, { recursive: true, force: true });
+			if (!registryExisted) fs.rmSync(path.join(BANK, ".scope-paths.json"), { force: true });
+			await freshSession();
+		}
 	});
-	it("keeps scope-off model context byte-compatible with missing scope config", async () => {
+	it("updates the legacy explicit filing guidance without re-registering tools", async () => {
+		const guidelines: string = tools.get("memory_update").promptGuidelines.join("\n");
+		expect(guidelines).toContain("Follow the filing guidance for the current turn");
+		expect(await injectedContent(userEvent("luminary"))).toContain(captureGuideline("scope-a").trimEnd());
+		await commands.get("memory").handler("config scope.name scope-b", ctx);
+		expect(await injectedContent(userEvent("luminary"))).toContain(captureGuideline("scope-b").trimEnd());
+	});
+	it("ships the default byte-identical to writing it out, and off means no scope line", async () => {
+		// `{}` must mean exactly what the documented default says it means.
+		write("config.json", "{}"); await freshSession();
+		const shipped = await injectedContent(userEvent("BetaOnly"));
+		expect(shipped).toContain("project scope: ");
+		write("config.json", JSON.stringify({ scope: { mode: "on", name: "" } })); await freshSession();
+		expect(await injectedContent(userEvent("BetaOnly"))).toBe(shipped);
+		// And the switch off returns the block to what it was before any of this existed.
 		write("config.json", JSON.stringify({ scope: { mode: "off" } })); await freshSession();
-		const off = await injectedContent(userEvent("BetaOnly")); expect(off).toContain("BetaOnly"); expect(off).not.toContain("scope:");
-		write("config.json", "{}"); await freshSession(); expect(await injectedContent(userEvent("BetaOnly"))).toBe(off);
+		const off = await injectedContent(userEvent("BetaOnly"));
+		expect(off).toContain("BetaOnly"); expect(off).not.toContain("scope:");
 	});
 });
 
