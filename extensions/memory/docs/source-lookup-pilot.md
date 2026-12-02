@@ -41,8 +41,22 @@ Grading: read every answer against its label (no judge model).
 | 11 | corpus-command-count | numbers | partial | partial | **correct**, and explained why both numbers exist |
 | 12 | legacy-scores | cross-project | not in record | not in record | **correct** — read the note it was never given |
 
-Correct-or-better: **A 5/12, B 8/12, C 10/12.** Median latency: **A 37 s, B 28 s, C 98 s**.
-Median first-hit time for the lookup itself: **0.21 s** — the cost is agent turns, not search.
+Correct: **A 4/12, B 6/12, C 8/12.** Correct or partly correct: **A 5/12, B 8/12, C 9/12.** Median latency:
+**A 37 s, B 28 s, C 98 s**. Median first-hit time for the lookup itself: **0.21 s** — the cost is agent turns, not
+search. An earlier draft published "A 5/12, B 8/12, C 10/12" as a single column; the 10/12 did not follow from the
+table above, which records two wrong answers and one partial in arm C.
+
+**How to read the arms — none of them is the shipped system.**
+
+- **Arm A is a lower bound, not `memory_search`.** Its context came from grepping the note bodies for the question's
+  content words. That misses a note whose alias list carries the word and its body does not, so arm A under-reads the
+  bank. A live turn reaches notes through the index, which is what an injection replay measures.
+- **Arm C had more than a lookup tool.** Its prompt allowed `bash`, so the agent could read the bank, the fixtures and
+  the turn list. Case #12 was answered from a note it was never given — a win for the agent's reach, not for source
+  lookup, and the reason its score should not be read as the score of one tool.
+- Part of the A-to-B gap is my grep against the real search, not only a note against a citation. What the arms do
+  support is the case-level pattern below: four questions the bank already holds were right in every arm, and three
+  questions had nothing in the bank for any arm to find.
 
 ## What the data supports
 
