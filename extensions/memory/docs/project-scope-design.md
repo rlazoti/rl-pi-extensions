@@ -107,11 +107,19 @@ changes which note wins a slot and where a new note is filed. The frozen scope c
 the cost: eight cases, same document names in different project folders, required recall 10/10
 and relevant slots 15/20 — one foreign note reaches a slot in each two-project case, which is what
 ranking instead of excluding buys and costs (`npm run eval`, and `evaluation.test.ts` keeps the
-labels). What it has *not* been measured against is the owner's bank: `scope.mode` is now `on`,
-but the bank holds no per-project folders, so nothing is foreign yet and injection behaves as it
-did. The gain there depends on notes being filed into `knowledge/<id>/`, which the per-prompt
-filing guidance asks for; `npm run eval` and `/memory log` are how a later session sees whether
-it is working.
+labels). The owner's bank has since been measured, on a copy, after filing 31 notes into project
+folders by one rule (the note's own text names exactly one project directory). Thirteen cases, real
+project directories, the same prompt with scope off then on, keyword search only: wanted note
+present **13/13 both ways**; slots belonging to a project other than the session's went **5 → 3**,
+and the 3 that survived are exactly the cases whose *question* named that project — "let the
+question decide", measured rather than asserted. The two that went were a BudgetKite style note in a
+PencilSprig session and a port note in the legacy-game session: demoted, then refused by the
+`balanced` floor. That collision is inherent — the weight is applied before the cut and before
+`topScore`, on purpose, because applying it afterwards promotes nothing — so a bank that wants a
+demotion never to become exclusion lowers `retrieval.minRelativeScore`. Scope itself still removes
+nothing. Hand filing also has to rewrite the notes that quote the old path: 98 references lived in
+48 files, and `history/` is deliberately left alone because a daily file records what was true that
+day (`/tmp/scope-ab/` holds the run, the plan, the archive and the revert list).
 
 What shipped as designed from the 2026-11-08 build: path-derived eligibility (`knowledge/shared/`
 and flat `knowledge/*.md` global; `knowledge/<id>/` per project), `/memory scope`, and doctor

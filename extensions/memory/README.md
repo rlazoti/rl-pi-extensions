@@ -377,6 +377,13 @@ is removed from `memory_search`. A question that names a project is answered fro
 session started in — `knowledge/<id>/` is read as a name, `knowledge/shared/` is read as prose. The rule before this
 one withheld every project folder from a session started in `$HOME` or a temp tree, which lost useful notes silently.
 
+**What a demotion does collide with is the retrieval floor.** The weight is applied before the floor compares a score
+with the top score, on purpose — otherwise a note the weight would promote is already gone — so a foreign note can fail
+the floor and be withheld. That is the floor doing its existing job on a lower number, not scope removing a note: the
+same note at the same weighted score in a bank with `retrieval.mode: off` would still be injected. Measured on a copy
+of a live bank with `balanced`: 5 of 28 knowledge slots belonged to another project, 2 of them were withheld, and the
+3 that survived were exactly the questions that named that project.
+
 Filing needs no setup either: each prompt states where a new note goes — `knowledge/<project>/<name>.md` for
 project-only guidance, flat `knowledge/<name>.md` for anything another project could use. No note is moved
 automatically. A bank that has folders but the switch off behaves exactly as an unscoped one, so filing and enabling
