@@ -31,6 +31,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   project kept both of its project notes. The frozen retrieval evaluation (the memory package's `eval`) is unchanged in both policies
   (22/24 recall `legacy`, 24/24 `balanced`), and each half of the rule was confirmed red with that half deleted.
 
+- **memory:** A possessive fragment no longer searches beside a real term. The live variant
+  `okay! sowhat's next?` still retrieved `knowledge/emacs-terminal-parity.md` at score 23: MiniSearch split
+  `sowhat's` into `so`, `what` and `s`; the typo term matched nothing, while the lone `s` matched key-sequence text.
+  A content-bearing lookup now drops possessive `'s` before lookup and retains the base term, while a query with no
+  content term remains searchable as written so exact key sequences such as `C-S-s` still work. Across 207 recorded
+  search-tool queries, no top-3 result changed; across 450 unique logged prompts, 76 changed top-3 context files, and
+  frozen recall stayed 22/24 (`legacy`) and 24/24 (`balanced`).
+
 - **powerline-footer:** The Git branch is on the top bar at 110 columns. The bar stopped filling at the first segment that did not fit and sent everything behind it to the row below, so one ~55-column path segment cost the branch its place with 44 columns of the row still empty — which is how the component came to look as if it never showed the branch at all. Both rows now pack in the preset's own order and skip only what does not fit, so a narrower segment behind a wide one still takes the free columns, and the only segment left unshown is one that fits neither row. Measured on this machine's `nerd` preset with a dirty tree: the branch is on the top bar at 70, 90, 110, 160 and 200 columns, where at ≤110 it sat on the secondary row. Three tests, each confirmed red against the old latching rule.
 
 - **emacs-feedback:** An inbox is no longer pre-created at session start. Registration wrote an empty `inbox/<session-id>.jsonl` before Emacs had sent anything, and the file was only removed by a clean `session_shutdown`, so every Pi session — including every `pi -c`, subagent, and non-interactive run — added two files that nothing ever read, and killed sessions never removed them. The Emacs client already creates its own inbox when it sends (and had a comment describing the Pi side as read-only), so the pre-create bought nothing: a queue of 445 inboxes held 0 feedback notes. Pi still writes the descriptor at start — Emacs needs it to find the session, which is what fixed a real bug — and creates the inbox now only on the three paths that empty or remove it: address, clear, and a hand-edited file arriving between reads.

@@ -10,12 +10,13 @@ import {
 	walkMarkdownFiles,
 	admitsToContext,
 	contentTerms,
+	indexSearchQuery,
 	topEligibleScore,
 	withheldShare,
 	MAX_WITHHELD_SHARE,
 	MemoryIndex,
 } from "./search.js";
-import { DEFAULT_RETRIEVAL, relevanceReason } from "./retrieval.js";
+import { DEFAULT_RETRIEVAL, relevanceReason, selectContext } from "./retrieval.js";
 
 // ── extractTitle ─────────────────────────────────────────────────
 
@@ -672,6 +673,26 @@ describe("a follow-up with nothing in it", () => {
 
 	it("offers no term to match on", () => {
 		expect(contentTerms("okay! so what's next?")).toEqual([]);
+	});
+
+	it("reduces a content-bearing possessive without discarding its base term", () => {
+		write("user-policy.md", "# User's policy\n\nPolicy owners approve changes.\n");
+		idx.build();
+		expect(indexSearchQuery("the user's policy?")).toBe("the user policy?");
+		expect(idx.search("the user's policy?").map((r) => r.path)).toContain("knowledge/user-policy.md");
+	});
+
+	it("does not let an apostrophe fragment score beside a typo term", () => {
+		// MiniSearch splits "sowhat's" into "so", "what" and "s". The lone "s" matched key-sequence
+		// text in a note and scored 23, even though the typo term itself matched nothing.
+		expect(indexSearchQuery("okay! sowhat's next?")).toBe("okay! sowhat next?");
+		expect(idx.search("okay! sowhat's next?").map((r) => r.path)).not.toContain("knowledge/emacs-keys.md");
+		expect(selectContext(idx, "okay! sowhat's next?", 3, { includeKnowledge: true, includeHistory: true }, BALANCED).hits).toEqual([]);
+	});
+
+	it("keeps a one-letter-only query searchable, because no content term exists to replace it", () => {
+		expect(indexSearchQuery("C-S-s?")).toBe("C-S-s?");
+		expect(idx.search("C-S-s?").map((r) => r.path)).toContain("knowledge/emacs-keys.md");
 	});
 
 	it("leaves the follow-up with no note, once the context policy judges rank one", () => {

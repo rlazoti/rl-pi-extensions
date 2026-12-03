@@ -90,6 +90,14 @@ export function contentTerms(query: string): string[] {
 		.filter((t) => t.length > 1 && !QUERY_STOPWORDS.has(t));
 }
 
+/** Terms handed to MiniSearch. A content-bearing query drops possessive "'s", whose split fragment
+ * otherwise scores beside the real terms ("sowhat's" became "sowhat" + "s", and the "s" found key text
+ * in an unrelated note). A query with no content terms stays whole, preserving C-S-s and similar
+ * one-letter key sequences; the injection floor still decides whether the result belongs in a prompt. */
+export function indexSearchQuery(query: string): string {
+	return contentTerms(query).length ? query.replace(/[\u2019']s(?=\b)/gu, "") : query;
+}
+
 /** Determine category from relative path */
 export function categorize(relPath: string): string {
 	if (relPath.startsWith("core/")) return "core";
@@ -389,8 +397,9 @@ export class MemoryIndex {
 	search(query: string, limit = 5, weight?: (rel: string) => number): SearchResult[] {
 		this.reconcile();
 		if (!query.trim()) return [];
+		const searchQuery = indexSearchQuery(query);
 
-		const results = (weight ? reweight(this.index.search(query), (r) => weight(String(r.id))) : this.index.search(query)).slice(0, limit);
+		const results = (weight ? reweight(this.index.search(searchQuery), (r) => weight(String(r.id))) : this.index.search(searchQuery)).slice(0, limit);
 		return results.map((r) => {
 			const stored = r as typeof r & { title: string; category: string };
 			const safe = resolveBankPath(this.root, r.id);
@@ -423,12 +432,13 @@ export class MemoryIndex {
 
 		const includeKnowledge = options?.includeKnowledge ?? true;
 		const includeHistory = options?.includeHistory ?? true;
+		const searchQuery = indexSearchQuery(query);
 
 		// limit*2 candidates, so category filtering can still fill `limit`. A weight is applied before
 		// this cut, not after it, or the note the weight would promote is already gone: the whole point
 		// of ranking is which `limit` files win the slots. `topScore` below is then read off the same
 		// numbers the cut used, so the bar a history file has to clear is the bar that applied.
-		const pooled = this.index.search(query).filter((r) => !options?.filter || options.filter(String(r.id)));
+		const pooled = this.index.search(searchQuery).filter((r) => !options?.filter || options.filter(String(r.id)));
 		const results = (options?.weight ? reweight(pooled, (r) => options.weight!(String(r.id))) : pooled).slice(0, limit * 2);
 		const eligibility = { includeKnowledge, includeHistory };
 		const topScore = topEligibleScore(
