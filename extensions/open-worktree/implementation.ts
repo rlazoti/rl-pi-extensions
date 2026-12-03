@@ -4,6 +4,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { configPath, loadConfig } from "./config.js";
 import { inferWorkspace } from "./infer.js";
 import { planLaunch, type LaunchPlan, type Target } from "./launch.js";
+import { LOST_TERMINAL_HINT, reclaimTerminal, type ReclaimOutcome } from "./terminal.js";
 import {
 	branchExists, chooseGuess, listWorktrees, markDirty, refusal, toplevelOf, type GitRunner, type Worktree,
 } from "./worktrees.js";
@@ -25,6 +26,10 @@ export interface TerminalResult {
 	error?: Error;
 }
 
+interface TakeoverResult extends TerminalResult {
+	terminal?: ReclaimOutcome;
+}
+
 export interface Deps {
 	agentDir: () => string;
 	env: () => NodeJS.ProcessEnv;
@@ -39,6 +44,10 @@ export interface Deps {
 	/** Run tmux; defaults to `pi.exec`. */
 	tmux?: (args: string[], cwd: string) => Promise<{ code: number; stderr: string }>;
 	clearScreen: () => void;
+	/** Make Pi's process group the terminal's foreground again after takeover. */
+	reclaimTerminal: () => ReclaimOutcome;
+	/** Write to the terminal while Pi's UI is stopped. */
+	writeTerminal: (text: string) => void;
 }
 
 const defaultDeps: Deps = {
@@ -59,6 +68,8 @@ const defaultDeps: Deps = {
 			});
 		}),
 	clearScreen: () => process.stdout.write("\x1b[2J\x1b[H"),
+	reclaimTerminal: () => reclaimTerminal(process.stdin.isTTY === true),
+	writeTerminal: (text) => process.stderr.write(text),
 };
 
 /** Make untrusted text (paths, branch names, stderr) safe for one terminal row. */
@@ -116,8 +127,8 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 					notify(ctx, "mode takeover needs Pi's terminal UI; use tmux-split, tmux-window or background here.", "warning");
 					return;
 				}
-				const result = await ctx.ui.custom<TerminalResult>((tui, _theme, _keybindings, done) => {
-					let outcome: TerminalResult = { status: null };
+				const result = await ctx.ui.custom<TakeoverResult>((tui, _theme, _keybindings, done) => {
+					let outcome: TakeoverResult = { status: null };
 					tui.stop();
 					try {
 						deps.clearScreen();
@@ -125,12 +136,30 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 					} catch (error) {
 						outcome = { status: null, error: error instanceof Error ? error : new Error(String(error)) };
 					} finally {
+						// Before tui.start(): its terminal mode change is what stops a
+						// Pi that no longer owns the terminal.
+						let terminal: ReclaimOutcome;
+						try {
+							terminal = deps.reclaimTerminal();
+						} catch {
+							terminal = "unavailable";
+						}
+						outcome = { ...outcome, terminal };
+						if (terminal === "failed") {
+							try {
+								deps.writeTerminal(LOST_TERMINAL_HINT);
+							} catch {
+								// The hint is best effort; the notification below repeats it.
+							}
+						}
 						tui.start();
 						tui.requestRender(true);
 					}
 					done(outcome);
 					return { render: () => [], invalidate: () => {} };
 				});
+				if (result?.terminal === "reclaimed") notify(ctx, `took the terminal back from ${display(plan.file)}, which left it in another process group`);
+				else if (result?.terminal === "failed") notify(ctx, "could not take the terminal back after the command; if Pi was suspended, `fg` resumed it", "warning");
 				if (result?.error) notify(ctx, `could not run ${display(plan.file)}: ${display(result.error.message)}`, "warning");
 				else if (result && result.status !== 0) {
 					const hint = result.status === 127 ? " (command not found; check `command` and `shell`)" : "";

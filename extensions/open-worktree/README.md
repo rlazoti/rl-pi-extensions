@@ -52,10 +52,21 @@ Examples:
 
 A bad field falls back to its default, with one warning that names it. The warning is not repeated on every press. A missing file means the defaults.
 
+## Takeover and the terminal
+
+An interactive shell normally turns on job control. It moves into its own process group and takes over the terminal. When it hands the whole job to its last command (zsh does that for `-c 'et .'`), nothing is left to give the terminal back. Pi then comes back as a background process. The kernel stops it (SIGTTOU) the moment it redraws, and you land at your shell with Pi suspended.
+
+Takeover guards against this twice:
+
+1. **No job control in the shell it runs.** zsh gets `+m -ic`. bash gets `-ic 'set +m; …'`, because bash ignores `+m` on its command line. Other shells run unchanged. The tmux and background modes keep job control: a pane is the shell's own terminal, and a detached start has none.
+2. **A reclaim before Pi redraws.** If another group still owns the terminal, a one-line `perl` program (Node has no `tcsetpgrp`) gives it back to Pi's group, and a notification says so. If that fails, a line printed before the redraw tells you to type `fg`, which resumes Pi.
+
 ## Limits
 
 - The tmux modes need Pi to be running inside tmux, and say so otherwise. They never fall back to another mode.
 - `takeover` needs Pi's terminal UI. In RPC mode, use a tmux mode or `background`.
+- With job control off, `ctrl+z` inside the command suspends Pi along with it, the same as in Pi's own `ctrl+g` editor. `fg` brings both back.
+- The reclaim needs `perl` (shipped with macOS and most Linux). Without it, a shell other than zsh or bash that keeps the terminal can still suspend Pi, and nothing is printed.
 - `background` only reports a failure to start. It cannot see the program exit later.
 - Directories it cannot read statically are skipped, not guessed: `cd $DIR`, `` cd `…` ``, globs, `bash -c "…"`.
 - `git checkout <x>` is not taken as a branch choice, because `<x>` may be a file or a commit.
@@ -63,11 +74,12 @@ A bad field falls back to its default, with one warning that names it. The warni
 
 ## Tests
 
-`npm test` covers four files:
+`npm test` covers five files:
 
 - `infer.test.ts`: the guess as a table of session histories
 - `worktrees.test.ts`: the porcelain parser and the refuse rule, plus a real git repository with a second worktree and a branch that is not checked out
 - `config.test.ts`: the config file
 - `launch.test.ts`: the launch plans, including quoting checked by a real shell
+- `terminal.test.ts`: the reclaim, plus a real pseudo-terminal (python3 `pty`) where a node process standing in for Pi runs the planned zsh and bash takeovers and checks it still owns the terminal afterwards. The bug's shape (`zsh -ic` with one command) is reproduced there, then reclaimed. These tests skip when python3, perl or the shell is missing.
 
 `implementation.test.ts` drives the extension through a fake Pi against real git repositories. One test starts a real detached process and checks it ran in the chosen worktree.

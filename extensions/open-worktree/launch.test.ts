@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DEFAULT_CONFIG } from "./config.ts";
-import { expandCommand, planLaunch, shellQuote } from "./launch.ts";
+import { expandCommand, planLaunch, shellQuote, takeoverShellArgs } from "./launch.ts";
 
 test("shellQuote round-trips through a real shell", () => {
 	for (const value of ["plain", "with space", "it's", "$HOME `x` \"q\"", "a\nb", ""]) {
@@ -23,8 +23,22 @@ test("expandCommand: known placeholders quoted, unknown left, missing value empt
 const target = { dir: "/r/fix", branch: "fix", repo: "/r/test" };
 const zsh = { shell: "/bin/zsh" };
 
+test("takeoverShellArgs: job control off for zsh and bash, other shells and -c passed through", () => {
+	const rows: Array<[string, boolean, string[]]> = [
+		["/bin/zsh", true, ["+m", "-ic", "et ."]],
+		["/opt/homebrew/bin/zsh", true, ["+m", "-ic", "et ."]],
+		["/bin/bash", true, ["-ic", "set +m; et ."]],
+		["/bin/sh", true, ["-ic", "et ."]],
+		["/usr/local/bin/fish", true, ["-ic", "et ."]],
+		["/bin/zsh", false, ["-c", "et ."]],
+		["/bin/bash", false, ["-c", "et ."]],
+		["zsh-wrapper", true, ["-ic", "et ."]],
+	];
+	for (const [shell, interactive, expected] of rows) assert.deepEqual(takeoverShellArgs(shell, "et .", interactive), expected, `${shell} interactive=${interactive}`);
+});
+
 test("planLaunch: takeover and background run the command in the worktree through an interactive shell", () => {
-	assert.deepEqual(planLaunch(DEFAULT_CONFIG, target, zsh), { kind: "takeover", file: "/bin/zsh", args: ["-ic", "et ."], cwd: "/r/fix" });
+	assert.deepEqual(planLaunch(DEFAULT_CONFIG, target, zsh), { kind: "takeover", file: "/bin/zsh", args: ["+m", "-ic", "et ."], cwd: "/r/fix" });
 	assert.deepEqual(planLaunch({ ...DEFAULT_CONFIG, mode: "background", command: "emacsclient -n {dir}" }, target, zsh), {
 		kind: "background", file: "/bin/zsh", args: ["-ic", "emacsclient -n '/r/fix'"], cwd: "/r/fix",
 	});
@@ -32,7 +46,7 @@ test("planLaunch: takeover and background run the command in the worktree throug
 
 test("planLaunch: shell choice: config, then $SHELL, then /bin/sh; interactive can be turned off", () => {
 	const plan = (config: Partial<typeof DEFAULT_CONFIG>, env = {}) => planLaunch({ ...DEFAULT_CONFIG, ...config }, target, env);
-	assert.deepEqual(plan({ shell: "/bin/bash" }, zsh), { kind: "takeover", file: "/bin/bash", args: ["-ic", "et ."], cwd: "/r/fix" });
+	assert.deepEqual(plan({ shell: "/bin/bash" }, zsh), { kind: "takeover", file: "/bin/bash", args: ["-ic", "set +m; et ."], cwd: "/r/fix" });
 	assert.deepEqual(plan({}, {}), { kind: "takeover", file: "/bin/sh", args: ["-ic", "et ."], cwd: "/r/fix" });
 	assert.deepEqual(plan({ interactive: false }, zsh), { kind: "takeover", file: "/bin/zsh", args: ["-c", "et ."], cwd: "/r/fix" });
 });

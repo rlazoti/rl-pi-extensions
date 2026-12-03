@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { COMMAND, createExtension, SHORTCUT, worktreeLabel, type Deps, type TerminalResult } from "./implementation.ts";
+import type { ReclaimOutcome } from "./terminal.ts";
 import type { GitRunner } from "./worktrees.ts";
 
 const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
@@ -70,6 +71,7 @@ function harness(options: {
 	terminalResult?: () => TerminalResult;
 	detachedResult?: { error?: Error };
 	tmuxResult?: { code: number; stderr: string };
+	reclaim?: () => ReclaimOutcome;
 	hasUI?: boolean;
 	mode?: ExtensionContext["mode"];
 	deps?: Partial<Deps>;
@@ -116,6 +118,11 @@ function harness(options: {
 			return options.tmuxResult ?? { code: 0, stderr: "" };
 		},
 		clearScreen: () => h.tuiLog.push("clear"),
+		reclaimTerminal: () => {
+			h.tuiLog.push("reclaim");
+			return options.reclaim ? options.reclaim() : "owned";
+		},
+		writeTerminal: (text) => h.tuiLog.push(`write:${text}`),
 		...options.deps,
 	})(pi);
 
@@ -165,8 +172,8 @@ test("one worktree: no picker, takeover runs `et .` through the interactive shel
 	const h = harness({ cwd: join(main, "src") });
 	await h.run();
 	assert.deepEqual(h.selects, []);
-	assert.deepEqual(h.terminal, [{ file: "/bin/zsh", args: ["-ic", "et ."], cwd: main }]);
-	assert.deepEqual(h.tuiLog, ["stop", "clear", "run", "start", "render"], "screen released before, restored after");
+	assert.deepEqual(h.terminal, [{ file: "/bin/zsh", args: ["+m", "-ic", "et ."], cwd: main }]);
+	assert.deepEqual(h.tuiLog, ["stop", "clear", "run", "reclaim", "start", "render"], "screen released before, restored after");
 	assert.match(h.notes[0]?.message ?? "", /open-worktree: opening main {2}/);
 });
 
@@ -228,7 +235,7 @@ test("takeover restores the screen even when the program cannot start, and repor
 	const { main } = repo(t);
 	const thrown = harness({ cwd: main, terminalResult: () => { throw new Error("boom"); } });
 	await thrown.run();
-	assert.deepEqual(thrown.tuiLog, ["stop", "clear", "run", "start", "render"]);
+	assert.deepEqual(thrown.tuiLog, ["stop", "clear", "run", "reclaim", "start", "render"]);
 	assert.match(thrown.notes.at(-1)?.message ?? "", /could not run \/bin\/zsh: boom/);
 
 	const notFound = harness({ cwd: main, terminalResult: () => ({ status: 127 }) });
@@ -238,6 +245,50 @@ test("takeover restores the screen even when the program cannot start, and repor
 	const ok = harness({ cwd: main });
 	await ok.run();
 	assert.ok(ok.notes.every((note) => note.level === "info"), "a clean exit reports nothing alarming");
+});
+
+test("takeover takes the terminal back before Pi redraws, and says so only when it had to", async (t) => {
+	const { main } = repo(t);
+
+	const reclaimed = harness({ cwd: main, reclaim: () => "reclaimed" });
+	await reclaimed.run();
+	assert.deepEqual(reclaimed.tuiLog, ["stop", "clear", "run", "reclaim", "start", "render"], "reclaim runs before tui.start");
+	assert.match(reclaimed.notes.at(-1)?.message ?? "", /took the terminal back from \/bin\/zsh/);
+	assert.equal(reclaimed.notes.at(-1)?.level, "info");
+
+	for (const quiet of ["owned", "not-a-terminal", "unavailable"] as const) {
+		const h = harness({ cwd: main, reclaim: () => quiet });
+		await h.run();
+		assert.ok(!h.notes.some((note) => /terminal back/.test(note.message)), `${quiet}: nothing to report`);
+		assert.ok(!h.tuiLog.some((entry) => entry.startsWith("write:")), `${quiet}: no hint printed`);
+	}
+});
+
+test("takeover that cannot take the terminal back prints the way out before Pi redraws, then warns", async (t) => {
+	const { main } = repo(t);
+	const h = harness({ cwd: main, reclaim: () => "failed" });
+	await h.run();
+	const hint = h.tuiLog.findIndex((entry) => entry.startsWith("write:"));
+	assert.ok(hint > h.tuiLog.indexOf("reclaim") && hint < h.tuiLog.indexOf("start"), "hint printed while the shell can still show it");
+	assert.match(h.tuiLog[hint] ?? "", /type `fg` to return/);
+	assert.match(h.notes.at(-1)?.message ?? "", /could not take the terminal back/);
+	assert.equal(h.notes.at(-1)?.level, "warning");
+});
+
+test("takeover still restores the screen when the reclaim or the hint throws", async (t) => {
+	const { main } = repo(t);
+	const throwing = harness({ cwd: main, reclaim: () => { throw new Error("no perl"); } });
+	await throwing.run();
+	assert.deepEqual(throwing.tuiLog, ["stop", "clear", "run", "reclaim", "start", "render"]);
+
+	const badWrite = harness({ cwd: main, reclaim: () => "failed", deps: { writeTerminal: () => { throw new Error("EPIPE"); } } });
+	await badWrite.run();
+	assert.deepEqual(badWrite.tuiLog, ["stop", "clear", "run", "reclaim", "start", "render"]);
+	assert.match(badWrite.notes.at(-1)?.message ?? "", /could not take the terminal back/);
+
+	const both = harness({ cwd: main, terminalResult: () => { throw new Error("boom"); }, reclaim: () => "reclaimed" });
+	await both.run();
+	assert.ok(both.notes.some((note) => /could not run \/bin\/zsh: boom/.test(note.message)), "the run error is still reported");
 });
 
 test("takeover outside the terminal UI refuses; no UI at all does nothing", async (t) => {
@@ -291,7 +342,7 @@ test("a broken config warns once, keeps working on defaults", async (t) => {
 	assert.equal(warnings.length, 1, "the same warning is not repeated on every press");
 	assert.match(warnings[0]?.message ?? "", /not valid JSON/);
 	assert.equal(h.terminal.length, 2);
-	assert.deepEqual(h.terminal[0]?.args, ["-ic", "et ."]);
+	assert.deepEqual(h.terminal[0]?.args, ["+m", "-ic", "et ."]);
 });
 
 test("outside any git repository: opens Pi's cwd and says so", async (t) => {

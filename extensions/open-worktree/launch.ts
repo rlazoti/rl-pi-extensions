@@ -44,6 +44,26 @@ export interface LaunchEnv {
 	shell?: string;
 }
 
+/**
+ * Arguments that run `command` in the shell attached to Pi's own terminal
+ * without job control.
+ *
+ * An interactive shell turns job control on: it moves itself into a process
+ * group of its own and makes that group the terminal's foreground. When it
+ * `exec`s its last command (zsh does for `-c 'et .'`) nothing is left to hand
+ * the terminal back, so Pi returns as a background process and the first
+ * terminal mode change stops it with SIGTTOU. zsh honours `+m` at startup;
+ * bash ignores it there and only honours `set +m` inside the command. Any
+ * other shell is passed through and left to the reclaim after takeover.
+ */
+export function takeoverShellArgs(shell: string, command: string, interactive: boolean): string[] {
+	if (!interactive) return ["-c", command];
+	const name = shell.slice(shell.lastIndexOf("/") + 1);
+	if (name === "zsh") return ["+m", "-ic", command];
+	if (name === "bash") return ["-ic", `set +m; ${command}`];
+	return ["-ic", command];
+}
+
 export function planLaunch(config: Config, target: Target, env: LaunchEnv): LaunchPlan | { error: string } {
 	const command = expandCommand(config.command, target);
 	const cwd = target.dir;
@@ -51,7 +71,9 @@ export function planLaunch(config: Config, target: Target, env: LaunchEnv): Laun
 	// Interactive so aliases and functions from the rc files resolve: `et` is
 	// an alias, which a plain `sh -c` would report as command not found.
 	const args = [config.interactive ? "-ic" : "-c", command];
-	if (config.mode === "takeover") return { kind: "takeover", file: shell, args, cwd };
+	// Only takeover shares Pi's terminal; a tmux pane is the shell's own
+	// terminal and a detached start has none, so job control stays on there.
+	if (config.mode === "takeover") return { kind: "takeover", file: shell, args: takeoverShellArgs(shell, command, config.interactive), cwd };
 	if (config.mode === "background") return { kind: "background", file: shell, args, cwd };
 
 	if (!env.tmux) {
