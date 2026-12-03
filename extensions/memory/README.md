@@ -385,10 +385,11 @@ subdirectory with nothing in it claims itself, so `/work/p/src` is `src`. Say wh
 `/memory project here <id>`, and drop one with `/memory project forget <id>`. `/memory scope` prints the name, the
 evidence that produced it, and the directory it was read from.
 
-**Rank, not hide.** A note from another project keeps 0.6 of its score; nothing is removed from a prompt, and nothing
-is removed from `memory_search`. A question that names a project is answered from that project whatever directory the
-session started in — `knowledge/<id>/` is read as a name, `knowledge/shared/` is read as prose. The rule before this
-one withheld every project folder from a session started in `$HOME` or a temp tree, which lost useful notes silently.
+**Rank, not hide.** A note from another project keeps 0.6 of its score; the scope rule removes nothing from
+`memory_search`, and injection weights candidates instead of filtering them. A question that names a project is answered
+from that project whatever directory the session started in — `knowledge/<id>/` is read as a name, `knowledge/shared/`
+is read as prose. The rule before this one withheld every project folder from a session started in `$HOME` or a temp
+tree, which lost useful notes silently.
 
 **What a demotion does collide with is the retrieval floor.** The weight is applied before the floor compares a score
 with the top score, on purpose — otherwise a note the weight would promote is already gone — so a foreign note can fail

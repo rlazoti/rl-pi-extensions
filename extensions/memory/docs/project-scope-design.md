@@ -67,7 +67,7 @@ prepended one at a time (`web-mouse-trap`), then a numeric suffix. The learned m
 authority and never re-assigns an id a directory already has, so a second checkout of one
 project keeps sharing the first one's id — which is what a second checkout needs.
 
-### Retrieval: rank, never hide
+### Retrieval: rank before the floor
 
 The 2026-10-27 table above is the reason: the hard filter "removes files from other projects and
 nothing else", and the 2026-12-01 log measurement found 6 % of injected notes from another
@@ -117,7 +117,9 @@ PencilSprig session and a port note in the legacy-game session: demoted, then re
 `balanced` floor. That collision is inherent — the weight is applied before the cut and before
 `topScore`, on purpose, because applying it afterwards promotes nothing — so a bank that wants a
 demotion never to become exclusion lowers `retrieval.minRelativeScore`. Scope itself still removes
-nothing. Hand filing also has to rewrite the notes that quote the old path: 98 references lived in
+nothing. Rodrigo accepted this measured collision on 2026-12-03 and kept `minRelativeScore: 0.4`: required recall was
+unchanged, and the withheld notes were unrelated to their prompts. If a needed foreign note fails to appear, revisit
+the weight's placement before the cut; do not lower the global floor first. Hand filing also has to rewrite the notes that quote the old path: 98 references lived in
 48 files, and `history/` is deliberately left alone because a daily file records what was true that
 day (`/tmp/scope-ab/` holds the run, the plan, the archive and the revert list).
 
