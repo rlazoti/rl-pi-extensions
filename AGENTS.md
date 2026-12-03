@@ -111,6 +111,13 @@ extensions/
 │   ├── widget.ts                   # Row above the editor: registration, spinner, teardown
 │   ├── viewer.ts                   # /todos panel: keys, sections, row budget
 │   └── README.md                   # Storage matrix, clearing modes, limits
+├── open-worktree/
+│   ├── index.ts                    # Entry point (re-exports implementation)
+│   ├── implementation.ts           # /inspect + ctrl+alt+e, picker via ctx.ui.select, runs the launch plan
+│   ├── infer.ts                    # Pure: session tool calls → worked-in dirs + latest branch intent
+│   ├── worktrees.ts                # git worktree list parser, guess choice, refuse rule (injected git runner)
+│   ├── config.ts launch.ts         # open-worktree.json; pure launch plan (takeover/tmux/background)
+│   └── README.md                   # Modes, config fields, limits
 └── rl-extensions/
     ├── index.ts                    # TUI extension manager
     └── picker.ts                   # Picker overlay (layout via panel.ts)

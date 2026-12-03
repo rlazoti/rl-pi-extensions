@@ -191,6 +191,14 @@ export function getAvailableExtensions(monorepoRoot: string): ExtensionDescripto
 			path: join(monorepoRoot, "extensions", "catchup"),
 		},
 		{
+			name: "open-worktree",
+			label: "open-worktree",
+			// Names the problem it solves: Pi's cwd stays put while the work moves
+			// to another branch or worktree, so "open editor" alone opens the wrong place.
+			description: "/inspect or ctrl+alt+e: open your editor in the worktree this session worked in",
+			path: join(monorepoRoot, "extensions", "open-worktree"),
+		},
+		{
 			name: "powerline-footer",
 			label: "powerline-footer",
 			description: "Powerline status bar in the editor border, with stash, model profiles and a welcome overlay",

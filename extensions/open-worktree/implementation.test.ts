@@ -1,0 +1,360 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { COMMAND, createExtension, SHORTCUT, worktreeLabel, type Deps, type TerminalResult } from "./implementation.ts";
+import type { GitRunner } from "./worktrees.ts";
+
+const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+
+const realGit: GitRunner = (args, cwd, timeoutMs) =>
+	new Promise((resolve) => {
+		execFile("git", args, { cwd, env: gitEnv, timeout: timeoutMs }, (error, stdout, stderr) => {
+			const code = error ? (typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : 1) : 0;
+			resolve({ code, stdout: String(stdout), stderr: String(stderr), killed: Boolean(error?.killed) });
+		});
+	});
+
+function repo(t: TestContext) {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-open-worktree-impl-")));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const main = join(root, "test");
+	mkdirSync(join(main, "src"), { recursive: true });
+	const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8" }).trim();
+	git(main, "init", "--quiet", "-b", "main");
+	git(main, "config", "user.name", "Test");
+	git(main, "config", "user.email", "test@example.test");
+	writeFileSync(join(main, "src", "a.ts"), "a\n");
+	git(main, "add", "-A");
+	git(main, "commit", "--quiet", "-m", "init");
+	return { root, main, git };
+}
+
+function session(...commands: string[]): SessionEntry[] {
+	const entries: SessionEntry[] = [];
+	const push = (message: Record<string, unknown>) =>
+		entries.push({
+			id: String(entries.length + 1),
+			parentId: entries.at(-1)?.id ?? null,
+			timestamp: new Date(0).toISOString(),
+			type: "message",
+			message: { timestamp: 0, ...message },
+		} as unknown as SessionEntry);
+	commands.forEach((command, i) => {
+		push({ role: "assistant", content: [{ type: "toolCall", id: `c${i}`, name: "bash", arguments: { command } }] });
+		push({ role: "toolResult", toolCallId: `c${i}`, toolName: "bash", isError: false, content: [] });
+	});
+	return entries;
+}
+
+interface Harness {
+	run: (via?: "command" | "shortcut") => Promise<void>;
+	notes: Array<{ message: string; level: string }>;
+	selects: string[][];
+	terminal: Array<{ file: string; args: string[]; cwd: string }>;
+	detached: Array<{ file: string; args: string[]; cwd: string }>;
+	tmuxCalls: Array<{ args: string[]; cwd: string }>;
+	tuiLog: string[];
+	registered: { commands: string[]; shortcuts: string[] };
+}
+
+function harness(options: {
+	cwd: string;
+	entries?: SessionEntry[];
+	config?: unknown | string;
+	env?: NodeJS.ProcessEnv;
+	pick?: (labels: string[]) => string | undefined | Promise<string | undefined>;
+	terminalResult?: () => TerminalResult;
+	detachedResult?: { error?: Error };
+	tmuxResult?: { code: number; stderr: string };
+	hasUI?: boolean;
+	mode?: ExtensionContext["mode"];
+	deps?: Partial<Deps>;
+}): Harness {
+	const h: Harness = {
+		run: async () => {},
+		notes: [], selects: [], terminal: [], detached: [], tmuxCalls: [], tuiLog: [],
+		registered: { commands: [], shortcuts: [] },
+	};
+	const handlers: Record<string, (ctx: ExtensionContext) => Promise<void>> = {};
+	const pi = {
+		exec: async () => { throw new Error("pi.exec must not be reached in these tests"); },
+		registerCommand: (name: string, command: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
+			h.registered.commands.push(name);
+			handlers.command = (ctx) => command.handler("", ctx);
+		},
+		registerShortcut: (key: string, shortcut: { handler: (ctx: ExtensionContext) => Promise<void> }) => {
+			h.registered.shortcuts.push(key);
+			handlers.shortcut = shortcut.handler;
+		},
+	} as unknown as ExtensionAPI;
+
+	const configText = options.config === undefined ? undefined : typeof options.config === "string" ? options.config : JSON.stringify(options.config);
+	createExtension({
+		agentDir: () => "/agent",
+		env: () => options.env ?? { SHELL: "/bin/zsh" },
+		home: () => "/nonexistent-home",
+		readConfig: () => {
+			if (configText === undefined) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			return configText;
+		},
+		git: realGit,
+		runInTerminal: (file, args, cwd) => {
+			h.tuiLog.push("run");
+			h.terminal.push({ file, args, cwd });
+			return options.terminalResult ? options.terminalResult() : { status: 0 };
+		},
+		startDetached: async (file, args, cwd) => {
+			h.detached.push({ file, args, cwd });
+			return options.detachedResult ?? {};
+		},
+		tmux: async (args, cwd) => {
+			h.tmuxCalls.push({ args, cwd });
+			return options.tmuxResult ?? { code: 0, stderr: "" };
+		},
+		clearScreen: () => h.tuiLog.push("clear"),
+		...options.deps,
+	})(pi);
+
+	const ctx = {
+		cwd: options.cwd,
+		mode: options.mode ?? "tui",
+		hasUI: options.hasUI ?? true,
+		sessionManager: { getBranch: () => options.entries ?? [] },
+		ui: {
+			notify: (message: string, level = "info") => h.notes.push({ message, level }),
+			select: async (_title: string, labels: string[]) => {
+				h.selects.push(labels);
+				return options.pick ? options.pick(labels) : labels[0];
+			},
+			custom: <T>(factory: (tui: unknown, theme: unknown, kb: unknown, done: (value: T) => void) => unknown) =>
+				new Promise<T>((resolve) => {
+					const tui = {
+						stop: () => h.tuiLog.push("stop"),
+						start: () => h.tuiLog.push("start"),
+						requestRender: () => h.tuiLog.push("render"),
+					};
+					factory(tui, {}, {}, resolve);
+				}),
+		},
+	} as unknown as ExtensionContext;
+	h.run = async (via = "command") => {
+		const handler = handlers[via];
+		assert.ok(handler, `${via} registered`);
+		await handler(ctx);
+	};
+	return h;
+}
+
+test("registers /inspect and ctrl+alt+e, both doing the same thing", async (t) => {
+	const { main } = repo(t);
+	const h = harness({ cwd: main });
+	assert.deepEqual(h.registered, { commands: [COMMAND], shortcuts: [SHORTCUT] });
+	assert.equal(COMMAND, "inspect");
+	assert.equal(SHORTCUT, "ctrl+alt+e");
+	await h.run("shortcut");
+	await h.run("command");
+	assert.equal(h.terminal.length, 2);
+});
+
+test("one worktree: no picker, takeover runs `et .` through the interactive shell in the repo", async (t) => {
+	const { main } = repo(t);
+	const h = harness({ cwd: join(main, "src") });
+	await h.run();
+	assert.deepEqual(h.selects, []);
+	assert.deepEqual(h.terminal, [{ file: "/bin/zsh", args: ["-ic", "et ."], cwd: main }]);
+	assert.deepEqual(h.tuiLog, ["stop", "clear", "run", "start", "render"], "screen released before, restored after");
+	assert.match(h.notes[0]?.message ?? "", /open-worktree: opening main {2}/);
+});
+
+test("the example from the request: worktree added on fix-abc is preselected and opened", async (t) => {
+	const { root, main, git } = repo(t);
+	const fix = join(root, "test-fix-abc");
+	git(main, "worktree", "add", "--quiet", "-b", "fix-abc", fix);
+	writeFileSync(join(fix, "change.ts"), "x\n");
+	const h = harness({
+		cwd: main,
+		entries: session("git worktree add -b fix-abc ../test-fix-abc", "cd ../test-fix-abc && npm test"),
+	});
+	await h.run();
+	assert.equal(h.selects.length, 1);
+	const labels = h.selects[0] as string[];
+	assert.equal(labels.length, 2);
+	assert.match(labels[0] as string, /^fix-abc .*test-fix-abc {2}• modified {2}← last touched$/);
+	assert.match(labels[1] as string, /^main /);
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [fix]);
+});
+
+test("picking another worktree opens that one; Esc opens nothing", async (t) => {
+	const { root, main, git } = repo(t);
+	const fix = join(root, "wt");
+	git(main, "worktree", "add", "--quiet", "-b", "fix", fix);
+	const entries = session(`cd ${fix}`);
+
+	const second = harness({ cwd: main, entries, pick: (labels) => labels[1] });
+	await second.run();
+	assert.deepEqual(second.terminal.map((call) => call.cwd), [main]);
+
+	const cancelled = harness({ cwd: main, entries, pick: () => undefined });
+	await cancelled.run();
+	assert.deepEqual(cancelled.terminal, []);
+	assert.deepEqual(cancelled.tuiLog, [], "the screen is never taken over on cancel");
+});
+
+test("refuse: the session's branch exists but no worktree has it checked out", async (t) => {
+	const { main, git } = repo(t);
+	git(main, "branch", "fix-abc");
+	const h = harness({ cwd: main, entries: session("git switch -c fix-abc") });
+	await h.run();
+	assert.deepEqual(h.selects, []);
+	assert.deepEqual(h.terminal, []);
+	assert.equal(h.notes.length, 1);
+	assert.equal(h.notes[0]?.level, "warning");
+	assert.match(h.notes[0]?.message ?? "", /fix-abc is not checked out in any worktree.*git switch fix-abc/);
+});
+
+test("no refusal when the branch is checked out where the session left it", async (t) => {
+	const { main, git } = repo(t);
+	git(main, "switch", "--quiet", "-c", "fix-abc");
+	const h = harness({ cwd: main, entries: session("git switch -c fix-abc") });
+	await h.run();
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [main]);
+});
+
+test("takeover restores the screen even when the program cannot start, and reports why", async (t) => {
+	const { main } = repo(t);
+	const thrown = harness({ cwd: main, terminalResult: () => { throw new Error("boom"); } });
+	await thrown.run();
+	assert.deepEqual(thrown.tuiLog, ["stop", "clear", "run", "start", "render"]);
+	assert.match(thrown.notes.at(-1)?.message ?? "", /could not run \/bin\/zsh: boom/);
+
+	const notFound = harness({ cwd: main, terminalResult: () => ({ status: 127 }) });
+	await notFound.run();
+	assert.match(notFound.notes.at(-1)?.message ?? "", /exited with code 127 \(command not found/);
+
+	const ok = harness({ cwd: main });
+	await ok.run();
+	assert.ok(ok.notes.every((note) => note.level === "info"), "a clean exit reports nothing alarming");
+});
+
+test("takeover outside the terminal UI refuses; no UI at all does nothing", async (t) => {
+	const { main } = repo(t);
+	const rpc = harness({ cwd: main, mode: "rpc" });
+	await rpc.run();
+	assert.deepEqual(rpc.terminal, []);
+	assert.match(rpc.notes.at(-1)?.message ?? "", /takeover needs Pi's terminal UI/);
+
+	const headless = harness({ cwd: main, hasUI: false });
+	await headless.run();
+	assert.deepEqual([headless.terminal, headless.notes], [[], []]);
+});
+
+test("tmux modes: refused outside tmux, run next to Pi's pane inside it, failure reported", async (t) => {
+	const { main } = repo(t);
+	const outside = harness({ cwd: main, config: { mode: "tmux-split" } });
+	await outside.run();
+	assert.deepEqual(outside.tmuxCalls, []);
+	assert.match(outside.notes.at(-1)?.message ?? "", /needs tmux/);
+
+	const env = { SHELL: "/bin/zsh", TMUX: "/tmp/tmux,1,0", TMUX_PANE: "%7" };
+	const inside = harness({ cwd: main, config: { mode: "tmux-split", tmux: { split: "below" } }, env });
+	await inside.run();
+	assert.deepEqual(inside.tmuxCalls, [{ args: ["split-window", "-v", "-t", "%7", "-c", main, "'/bin/zsh' '-ic' 'et .'"], cwd: main }]);
+	assert.deepEqual(inside.terminal, [], "tmux modes never take over Pi's screen");
+
+	const failing = harness({ cwd: main, config: { mode: "tmux-window" }, env, tmuxResult: { code: 1, stderr: "no server running\n" } });
+	await failing.run();
+	assert.match(failing.notes.at(-1)?.message ?? "", /tmux failed: no server running/);
+});
+
+test("background mode starts the command detached and reports a failure to start", async (t) => {
+	const { main } = repo(t);
+	const config = { mode: "background", command: "emacsclient -n {dir}" };
+	const ok = harness({ cwd: main, config });
+	await ok.run();
+	assert.deepEqual(ok.detached, [{ file: "/bin/zsh", args: ["-ic", `emacsclient -n '${main}'`], cwd: main }]);
+
+	const failing = harness({ cwd: main, config, detachedResult: { error: new Error("spawn ENOENT") } });
+	await failing.run();
+	assert.match(failing.notes.at(-1)?.message ?? "", /could not start \/bin\/zsh: spawn ENOENT/);
+});
+
+test("a broken config warns once, keeps working on defaults", async (t) => {
+	const { main } = repo(t);
+	const h = harness({ cwd: main, config: "{ nope" });
+	await h.run();
+	await h.run();
+	const warnings = h.notes.filter((note) => note.level === "warning");
+	assert.equal(warnings.length, 1, "the same warning is not repeated on every press");
+	assert.match(warnings[0]?.message ?? "", /not valid JSON/);
+	assert.equal(h.terminal.length, 2);
+	assert.deepEqual(h.terminal[0]?.args, ["-ic", "et ."]);
+});
+
+test("outside any git repository: opens Pi's cwd and says so", async (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-open-worktree-norepo-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const h = harness({ cwd: dir });
+	await h.run();
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [dir]);
+	assert.match(h.notes[0]?.message ?? "", /no git worktree found/);
+});
+
+test("work in another repository: both repositories' worktrees are offered, the worked-in one first", async (t) => {
+	const a = repo(t);
+	const b = repo(t);
+	const h = harness({ cwd: a.main, entries: session(`git -C ${b.main} status`) });
+	await h.run();
+	const labels = h.selects[0] ?? [];
+	assert.equal(labels.length, 2);
+	assert.ok((labels[0] as string).includes(b.main) && (labels[0] as string).endsWith("← last touched"));
+	assert.ok((labels[1] as string).includes(a.main));
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [b.main]);
+});
+
+test("a second press while the picker is open is ignored", { timeout: 10_000 }, async (t) => {
+	const { root, main, git } = repo(t);
+	git(main, "worktree", "add", "--quiet", "-b", "x", join(root, "wt"));
+	// Only the first picker waits; any later one answers at once, so a missing
+	// guard shows up as a second select (red), never as a hang.
+	let release: (value: string | undefined) => void = () => {};
+	let opened = 0;
+	const h = harness({
+		cwd: main,
+		pick: () => (opened++ === 0 ? new Promise((resolve) => { release = resolve; }) : undefined),
+	});
+	const first = h.run();
+	for (let i = 0; i < 100 && h.selects.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(h.selects.length, 1, "the first picker is open");
+	await h.run("shortcut");
+	release(undefined);
+	await first;
+	assert.equal(h.selects.length, 1, "the second press opened nothing");
+	assert.deepEqual(h.terminal, []);
+});
+
+test("worktreeLabel: branch or detached, home shortened, marks, control characters neutralised", () => {
+	const base = { detached: false, bare: false, locked: false, prunable: false };
+	assert.equal(worktreeLabel({ ...base, path: "/h/u/x", branch: "b" }, "/h/u", false), "b  ~/x");
+	assert.equal(worktreeLabel({ ...base, path: "/x", detached: true, dirty: true, locked: true }, "/h/u", true), "(detached)  /x  • modified, locked  ← last touched");
+	assert.equal(worktreeLabel({ ...base, path: "/x\u001b[2J", branch: "b\nc" }, "", false), "b\\nc  /x?[2J");
+});
+
+test("real processes: background mode really runs in the chosen worktree", async (t) => {
+	const { root, main, git } = repo(t);
+	const fix = join(root, "test-fix-abc");
+	git(main, "worktree", "add", "--quiet", "-b", "fix-abc", fix);
+	const out = join(root, "pwd.txt");
+	const h = harness({
+		cwd: main,
+		entries: session("git worktree add -b fix-abc ../test-fix-abc"),
+		config: { mode: "background", shell: "/bin/sh", interactive: false, command: `pwd > '${out}'` },
+		deps: { startDetached: undefined as unknown as Deps["startDetached"] },
+	});
+	await h.run();
+	for (let i = 0; i < 60 && !existsSync(out); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(realpathSync(readFileSync(out, "utf8").trim()), fix);
+});

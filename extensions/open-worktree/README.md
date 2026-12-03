@@ -1,0 +1,73 @@
+# open-worktree
+
+`/inspect` (or `ctrl+alt+e`) opens your editor in **the worktree this Pi session worked in**, not the directory Pi was started in.
+
+Pi's working directory never moves. When the agent does its work on another branch or in another worktree (`git worktree add -b fix-abc ../test-fix-abc`, `cd ../test-fix-abc && …`), a new tmux pane still opens in the original checkout. This extension reads the session back to find where the work happened and opens the configured command there.
+
+Enable **open-worktree** in `/rl-extensions`, then `/reload`.
+
+## How it picks the worktree
+
+1. **Guess.** It walks the session's tool calls from newest to oldest:
+   - the folder of each successful `edit` or `write`
+   - the directories in `bash` calls: `cd X`, `pushd X`, `git -C X`, `git --work-tree=X`, `git worktree add X`
+
+   The first one inside a git worktree wins. With no such call, it uses Pi's own working directory. Nested calls (codemode) count too. `read` does not, because reading a file is not working in it.
+2. **Confirm.** If the repository has more than one worktree, a picker lists them all: branch, path, `modified` when there are uncommitted changes, and `← last touched` on the guess, which is listed first. Enter opens it, Esc opens nothing. If the work happened in another repository, Pi's own repository's worktrees are listed too. With one worktree there is no picker, only a one-line notice.
+3. **Refuse.** If the session's latest branch (from `git checkout -b`, `git switch -c`, `git switch <branch>`, or `git worktree add -b`) exists but is not checked out in any worktree, nothing opens. You get a message saying which branch and how to check it out. It never creates a worktree or switches a branch for you.
+
+A worktree always has its branch checked out, so "worktree + branch" is just a directory.
+
+## Configuration
+
+`~/.pi/agent/open-worktree.json`. Every field is optional. These are the defaults:
+
+```json
+{
+  "command": "et .",
+  "mode": "takeover",
+  "interactive": true,
+  "tmux": { "split": "right" }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `command` | Shell command, run with its working directory set to the worktree. `{dir}`, `{branch}`, `{repo}` are replaced with shell-quoted values (`{repo}` is the main worktree). |
+| `mode` | `takeover`: pause Pi's screen, run the command in this terminal, come back when it exits (like `ctrl+g`). `tmux-split`: new pane next to Pi's. `tmux-window`: new window after Pi's. `background`: start it detached and return at once, for GUI clients. |
+| `shell` | Absolute path of the shell that runs `command`. Defaults to `$SHELL`, else `/bin/sh`. |
+| `interactive` | Run the shell with `-ic`, so aliases and functions from your rc files work (`et` is a zsh alias). Set `false` for a faster plain `-c` when the command is a real program. |
+| `tmux.split` | `right` or `below`, for `tmux-split`. |
+| `tmux.size` | tmux `-l` value: cells (`80`) or a percentage (`"40%"`). |
+
+Examples:
+
+```json
+{ "command": "emacsclient -n {dir}", "mode": "background" }
+```
+
+```json
+{ "command": "et .", "mode": "tmux-split", "tmux": { "split": "below", "size": "60%" } }
+```
+
+A bad field falls back to its default, with one warning that names it. The warning is not repeated on every press. A missing file means the defaults.
+
+## Limits
+
+- The tmux modes need Pi to be running inside tmux, and say so otherwise. They never fall back to another mode.
+- `takeover` needs Pi's terminal UI. In RPC mode, use a tmux mode or `background`.
+- `background` only reports a failure to start. It cannot see the program exit later.
+- Directories it cannot read statically are skipped, not guessed: `cd $DIR`, `` cd `…` ``, globs, `bash -c "…"`.
+- `git checkout <x>` is not taken as a branch choice, because `<x>` may be a file or a commit.
+- The `modified` mark comes from `git status` with a 1.5 s timeout per worktree. On a very large checkout it may be left off.
+
+## Tests
+
+`npm test` covers four files:
+
+- `infer.test.ts`: the guess as a table of session histories
+- `worktrees.test.ts`: the porcelain parser and the refuse rule, plus a real git repository with a second worktree and a branch that is not checked out
+- `config.test.ts`: the config file
+- `launch.test.ts`: the launch plans, including quoting checked by a real shell
+
+`implementation.test.ts` drives the extension through a fake Pi against real git repositories. One test starts a real detached process and checks it ran in the chosen worktree.
