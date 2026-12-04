@@ -6,7 +6,10 @@ import type { Config } from "./config.js";
  */
 
 export interface Target {
+	/** The directory to open: the worktree, or the subdirectory of it Pi runs in. */
 	dir: string;
+	/** The worktree's root; `dir` when absent. */
+	worktree?: string;
 	branch?: string;
 	/** The main worktree's path, i.e. the repository. */
 	repo?: string;
@@ -25,14 +28,16 @@ export function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-const PLACEHOLDER = /\{(dir|branch|repo)\}/;
+const PLACEHOLDER = /\{(dir|worktree|branch|repo)\}/;
 const PLACEHOLDER_ERROR = "use a placeholder only as an argument or --option=value in a simple command (for example, emacsclient -n {dir})";
 
 /** Quote data only where it will become a shell argument. Do not try to rewrite shell programs. */
 export function expandCommand(template: string, target: Target): string | { error: string } {
 	if (!PLACEHOLDER.test(template)) return template;
-	const values: Record<string, string | undefined> = { dir: target.dir, branch: target.branch, repo: target.repo };
-	const word = /(?:(--[A-Za-z0-9_-]+=)?(['"]?)\{(dir|branch|repo)\}\2|[A-Za-z0-9_./%+,:@={}~-]+|'[^'\\\r\n]*'|"[^"\\$`\r\n]*")(?=[ \t]|$)/y;
+	const values: Record<string, string | undefined> = {
+		dir: target.dir, worktree: target.worktree ?? target.dir, branch: target.branch, repo: target.repo,
+	};
+	const word = /(?:(--[A-Za-z0-9_-]+=)?(['"]?)\{(dir|worktree|branch|repo)\}\2|[A-Za-z0-9_./%+,:@={}~-]+|'[^'\\\r\n]*'|"[^"\\$`\r\n]*")(?=[ \t]|$)/y;
 	const spaces = /[ \t]*/y;
 	let command = "";
 	let cursor = 0;

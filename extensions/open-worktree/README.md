@@ -18,6 +18,8 @@ Enable **open-worktree** in `/rl-extensions`, then `/reload`.
 
 A worktree always has its branch checked out, so "worktree + branch" is just a directory.
 
+**Which folder in it.** If Pi runs in a subdirectory of its worktree, the editor opens at that same subdirectory in the chosen worktree. In a monorepo the root is rarely where the session lives: Pi started in `~/world/trees/root/src/areas/platforms/banking` opens `areas/platforms/banking`, not `src/`. If you pick a sibling worktree, the same subdirectory opens there when it exists. If it does not exist there (an uncommitted folder, a sparse checkout), the worktree's root opens. The picker title and the notice name the subdirectory. A worktree of another repository always opens at its root, because Pi's place has no meaning there.
+
 ## Configuration
 
 `~/.pi/agent/open-worktree.json`. Every field is optional. These are the defaults:
@@ -33,7 +35,7 @@ A worktree always has its branch checked out, so "worktree + branch" is just a d
 
 | Field | Meaning |
 |---|---|
-| `command` | Shell command. Its working directory is the selected worktree. In a simple command, `{dir}`, `{branch}`, and `{repo}` pass the worktree path, branch name, and main worktree path as arguments. |
+| `command` | Shell command. Its working directory is the folder opened (see *Which folder in it*). In a simple command, `{dir}`, `{worktree}`, `{branch}`, and `{repo}` pass that folder, the worktree's root, the branch name, and the main worktree path as arguments. |
 | `mode` | `takeover`: pause Pi's screen, run the command in this terminal, come back when it exits (like `ctrl+g`). `tmux-split`: new pane next to Pi's. `tmux-window`: new window after Pi's. `background`: start it detached and return at once, for GUI clients. |
 | `shell` | Absolute path of the shell that runs `command`. Defaults to `$SHELL`, else `/bin/sh`. |
 | `interactive` | Run the shell with `-ic`, so aliases and functions from your rc files work (`et` is a zsh alias). Set `false` for a faster plain `-c` when the command is a real program. |
@@ -79,7 +81,7 @@ Takeover guards against this twice:
 `npm test` covers five files:
 
 - `infer.test.ts`: the guess as a table of session histories
-- `worktrees.test.ts`: the porcelain parser and the refuse rule, plus a real git repository with a second worktree and a branch that is not checked out
+- `worktrees.test.ts`: the porcelain parser, the refuse rule, and the subdirectory mapping (including a symlinked path and a file that is not a folder to open), plus a real git repository with a second worktree and a branch that is not checked out
 - `config.test.ts`: the config file
 - `launch.test.ts`: the launch plans, including quoting checked by a real shell
 - `terminal.test.ts`: the reclaim, plus a real pseudo-terminal (python3 `pty`) where a node process standing in for Pi runs the planned zsh and bash takeovers and checks it still owns the terminal afterwards. The bug's shape (`zsh -ic` with one command) is reproduced there, then reclaimed. These tests skip when python3, perl or the shell is missing.

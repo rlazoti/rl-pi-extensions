@@ -55,6 +55,7 @@ interface Harness {
 	run: (via?: "command" | "shortcut") => Promise<void>;
 	notes: Array<{ message: string; level: string }>;
 	selects: string[][];
+	titles: string[];
 	terminal: Array<{ file: string; args: string[]; cwd: string }>;
 	detached: Array<{ file: string; args: string[]; cwd: string }>;
 	tmuxCalls: Array<{ args: string[]; cwd: string }>;
@@ -78,7 +79,7 @@ function harness(options: {
 }): Harness {
 	const h: Harness = {
 		run: async () => {},
-		notes: [], selects: [], terminal: [], detached: [], tmuxCalls: [], tuiLog: [],
+		notes: [], selects: [], titles: [], terminal: [], detached: [], tmuxCalls: [], tuiLog: [],
 		registered: { commands: [], shortcuts: [] },
 	};
 	const handlers: Record<string, (ctx: ExtensionContext) => Promise<void>> = {};
@@ -133,7 +134,8 @@ function harness(options: {
 		sessionManager: { getBranch: () => options.entries ?? [] },
 		ui: {
 			notify: (message: string, level = "info") => h.notes.push({ message, level }),
-			select: async (_title: string, labels: string[]) => {
+			select: async (title: string, labels: string[]) => {
+				h.titles.push(title);
 				h.selects.push(labels);
 				return options.pick ? options.pick(labels) : labels[0];
 			},
@@ -169,12 +171,52 @@ test("registers /inspect and ctrl+alt+e, both doing the same thing", async (t) =
 
 test("one worktree: no picker, takeover runs `et .` through the interactive shell in the repo", async (t) => {
 	const { main } = repo(t);
-	const h = harness({ cwd: join(main, "src") });
+	const h = harness({ cwd: main });
 	await h.run();
 	assert.deepEqual(h.selects, []);
 	assert.deepEqual(h.terminal, [{ file: "/bin/zsh", args: ["+m", "-ic", "et ."], cwd: main }]);
 	assert.deepEqual(h.tuiLog, ["stop", "clear", "run", "reclaim", "start", "render"], "screen released before, restored after");
 	assert.match(h.notes[0]?.message ?? "", /open-worktree: opening main {2}/);
+	assert.doesNotMatch(h.notes[0]?.message ?? "", / in /, "Pi runs at the root: nothing to add");
+});
+
+test("Pi in a subdirectory: the editor opens there, not at the worktree root (World: src/areas/platforms/banking)", async (t) => {
+	const { main } = repo(t);
+	const zone = join(main, "areas", "platforms", "banking");
+	mkdirSync(zone, { recursive: true });
+	const h = harness({ cwd: zone, entries: session(`cd ${zone} && git status`, `git -C ${main} log -1`) });
+	await h.run();
+	assert.deepEqual(h.selects, []);
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [zone]);
+	assert.match(h.notes[0]?.message ?? "", /opening main {2}.* in areas\/platforms\/banking$/);
+});
+
+test("a sibling worktree opens at the same subdirectory when it has one, at its root when it does not", async (t) => {
+	const { root, main, git } = repo(t);
+	const fix = join(root, "wt");
+	git(main, "worktree", "add", "--quiet", "-b", "fix", fix);
+
+	const tracked = harness({ cwd: join(main, "src"), entries: session(`cd ${fix}`) });
+	await tracked.run();
+	assert.equal(tracked.titles[0], "Open which worktree? Opens src where it exists.");
+	assert.deepEqual(tracked.terminal.map((call) => call.cwd), [join(fix, "src")], "src is committed, so the sibling has it");
+
+	const local = join(main, "scratch");
+	mkdirSync(local);
+	const untracked = harness({ cwd: local, entries: session(`cd ${fix}`) });
+	await untracked.run();
+	assert.deepEqual(untracked.terminal.map((call) => call.cwd), [fix], "an untracked folder exists only in Pi's worktree");
+
+	const back = harness({ cwd: local, entries: session(`cd ${fix}`), pick: (labels) => labels[1] });
+	await back.run();
+	assert.deepEqual(back.terminal.map((call) => call.cwd), [local], "picking Pi's own worktree returns to the subdirectory");
+});
+
+test("{dir} is the directory opened and {worktree} its root", async (t) => {
+	const { main } = repo(t);
+	const h = harness({ cwd: join(main, "src"), config: { command: "edit {dir} --root={worktree}" } });
+	await h.run();
+	assert.deepEqual(h.terminal.map((call) => call.args.at(-1)), [`edit '${join(main, "src")}' --root='${main}'`]);
 });
 
 test("the example from the request: worktree added on fix-abc is preselected and opened", async (t) => {
@@ -410,6 +452,17 @@ test("work in another repository: both repositories' worktrees are offered, the 
 	assert.ok((labels[0] as string).includes(b.main) && (labels[0] as string).endsWith("← last touched"));
 	assert.ok((labels[1] as string).includes(a.main));
 	assert.deepEqual(h.terminal.map((call) => call.cwd), [b.main]);
+});
+
+test("work in another repository: Pi's subdirectory is not carried into it, even when a folder of that name exists", async (t) => {
+	const a = repo(t);
+	const b = repo(t);
+	const h = harness({ cwd: join(a.main, "src"), entries: session(`git -C ${b.main} status`) });
+	await h.run();
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [b.main], "b/src exists, but it is not where Pi runs");
+	const own = harness({ cwd: join(a.main, "src"), entries: session(`git -C ${b.main} status`), pick: (labels) => labels[1] });
+	await own.run();
+	assert.deepEqual(own.terminal.map((call) => call.cwd), [join(a.main, "src")]);
 });
 
 test("a second press while the picker is open is ignored", { timeout: 10_000 }, async (t) => {

@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { BranchIntent } from "./infer.js";
 
 /**
@@ -69,6 +69,47 @@ export function nearestExisting(dir: string, exists: (path: string) => boolean =
 		if (parent === current) return undefined;
 		current = parent;
 	}
+}
+
+/**
+ * Where `dir` sits inside the worktree `top`: "" at its root, a relative path
+ * below it, undefined when it is outside. Git prints the resolved path, so a
+ * `dir` that reaches the worktree through a symlink (macOS `/tmp`) is compared
+ * resolved too.
+ */
+export function subdirWithin(top: string, dir: string, realpath: (path: string) => string = realpathSync): string | undefined {
+	const candidates = [dir];
+	try {
+		const real = realpath(dir);
+		if (real !== dir) candidates.push(real);
+	} catch {
+		// A directory that is gone can only be compared as written.
+	}
+	for (const candidate of candidates) {
+		const path = relative(top, candidate);
+		if (path === "") return "";
+		if (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`)) return path;
+	}
+	return undefined;
+}
+
+function isDirectory(path: string): boolean {
+	try {
+		return statSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The directory to open in `worktree`: the same subdirectory Pi runs in when
+ * that worktree has it, else the worktree's root. In a monorepo the root is
+ * rarely where the session lives (World: `src/` vs `src/areas/platforms/banking`).
+ */
+export function openDirIn(worktree: string, subdir: string | undefined, exists: (path: string) => boolean = isDirectory): string {
+	if (!subdir) return worktree;
+	const dir = join(worktree, subdir);
+	return exists(dir) ? dir : worktree;
 }
 
 /** The top of the worktree containing `dir`, or undefined when it is not in one. */

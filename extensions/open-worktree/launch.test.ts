@@ -20,6 +20,13 @@ test("expandCommand: known placeholders quoted, unknown left, missing value empt
 	assert.equal(expandCommand("x {repo} {other}", { dir: "/a" }), "x '' {other}");
 });
 
+test("expandCommand: {worktree} is the worktree's root, {dir} the directory opened in it", () => {
+	const target = { dir: "/w/src/areas/banking", worktree: "/w/src" };
+	assert.equal(expandCommand("code {worktree} {dir}", target), "code '/w/src' '/w/src/areas/banking'");
+	assert.equal(expandCommand("code {worktree}", { dir: "/w/src" }), "code '/w/src'", "no subdirectory: both name the root");
+	assert.ok("error" in planLaunch({ ...DEFAULT_CONFIG, command: "{worktree} ." }, target, {}), "same rule as the other placeholders");
+});
+
 test("quoted and bare placeholders both deliver exactly one literal argument", () => {
 	const dir = "/a b/it's/$HOME/line\nbreak";
 	for (const template of ['printf %s {dir}', 'printf %s "{dir}"', "printf %s '{dir}'", 'printf %s --path="{dir}"']) {

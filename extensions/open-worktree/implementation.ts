@@ -6,7 +6,8 @@ import { inferWorkspace } from "./infer.js";
 import { planLaunch, type LaunchPlan, type Target } from "./launch.js";
 import { LOST_TERMINAL_HINT, reclaimTerminal, type ReclaimOutcome } from "./terminal.js";
 import {
-	branchExists, chooseGuess, listWorktrees, markDirty, refusal, toplevelOf, type GitRunner, type Worktree,
+	branchExists, chooseGuess, listWorktrees, markDirty, openDirIn, refusal, subdirWithin, toplevelOf,
+	type GitRunner, type Worktree,
 } from "./worktrees.js";
 
 /**
@@ -240,21 +241,30 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 					return;
 				}
 
+				// Pi's place inside its own worktree (World: areas/platforms/banking),
+				// carried into whichever worktree of that repository is opened.
+				const cwdWorktrees = cwdTop ? (contains(repoWorktrees, cwdTop) ? repoWorktrees : otherWorktrees) : [];
+				const subdir = cwdTop ? subdirWithin(cwdTop, ctx.cwd) : undefined;
+
 				let chosen = guess;
 				if (all.length > 1) {
 					const ordered = [guess, ...all.filter((worktree) => worktree.path !== guess.path)];
 					const labels = ordered.map((worktree) => worktreeLabel(worktree, home, worktree.path === guess.path));
-					const picked = await ctx.ui.select("Open which worktree?", labels);
+					const title = subdir ? `Open which worktree? Opens ${display(subdir)} where it exists.` : "Open which worktree?";
+					const picked = await ctx.ui.select(title, labels);
 					if (picked === undefined) return;
 					const index = labels.indexOf(picked);
 					if (index === -1) return;
 					chosen = ordered[index] as Worktree;
-				} else {
-					notify(ctx, `opening ${worktreeLabel(guess, home, false)}`);
 				}
 
+				const dir = contains(cwdWorktrees, chosen.path) ? openDirIn(chosen.path, subdir) : chosen.path;
+				if (all.length <= 1) {
+					const inside = dir === chosen.path ? "" : ` in ${display(subdir ?? "")}`;
+					notify(ctx, `opening ${worktreeLabel(guess, home, false)}${inside}`);
+				}
 				const repo = (repoWorktrees.some((worktree) => worktree.path === chosen.path) ? repoWorktrees : otherWorktrees)[0]?.path;
-				await launch({ dir: chosen.path, branch: chosen.branch, repo });
+				await launch({ dir, worktree: chosen.path, branch: chosen.branch, repo });
 			} catch (error) {
 				notify(ctx, display(error instanceof Error ? error.message : String(error), 300), "warning");
 			} finally {

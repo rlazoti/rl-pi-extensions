@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
-	branchExists, chooseGuess, listWorktrees, markDirty, nearestExisting, parseWorktreeList, refusal, toplevelOf,
+	branchExists, chooseGuess, listWorktrees, markDirty, nearestExisting, openDirIn, parseWorktreeList, refusal, subdirWithin,
+	toplevelOf,
 	type GitRunner, type Worktree,
 } from "./worktrees.ts";
 
@@ -78,6 +79,45 @@ test("chooseGuess: newest worked-in worktree, then the intent's branch, then Pi'
 	assert.equal(chooseGuess(worktrees, [], "/elsewhere", "/r/test")?.path, "/r/test");
 	assert.equal(chooseGuess(worktrees, [], undefined, undefined)?.path, "/r/test", "falls back to the first");
 	assert.equal(chooseGuess([], [], undefined, undefined), undefined);
+});
+
+test("subdirWithin: root, below, outside, and a lookalike prefix", () => {
+	const asWritten = (path: string) => path;
+	assert.equal(subdirWithin("/w/src", "/w/src", asWritten), "");
+	assert.equal(subdirWithin("/w/src", "/w/src/areas/platforms/banking", asWritten), join("areas", "platforms", "banking"));
+	assert.equal(subdirWithin("/w/src", "/w", asWritten), undefined, "above the worktree");
+	assert.equal(subdirWithin("/w/src", "/w/src-other/x", asWritten), undefined, "a sibling sharing the prefix is not inside");
+	assert.equal(subdirWithin("/w/src", "/elsewhere", asWritten), undefined);
+	assert.equal(subdirWithin("/w/src", "/w/src/..dots", asWritten), "..dots", "a name starting with two dots is still inside");
+});
+
+test("subdirWithin: compares the resolved path when the written one is outside", () => {
+	const realpath = (path: string) => path.replace(/^\/tmp\//, "/private/tmp/");
+	assert.equal(subdirWithin("/private/tmp/r", "/tmp/r/pkg", realpath), "pkg");
+	const throwing = () => { throw new Error("ENOENT"); };
+	assert.equal(subdirWithin("/r", "/r/gone", throwing), "gone", "a missing directory is compared as written");
+	assert.equal(subdirWithin("/private/tmp/r", "/tmp/r/gone", throwing), undefined);
+});
+
+test("openDirIn: the same subdirectory when the worktree has it, else its root", () => {
+	const present = new Set([join("/w/a", "areas", "banking")]);
+	const exists = (path: string) => present.has(path);
+	assert.equal(openDirIn("/w/a", join("areas", "banking"), exists), join("/w/a", "areas", "banking"));
+	assert.equal(openDirIn("/w/b", join("areas", "banking"), exists), "/w/b", "missing in this worktree");
+	assert.equal(openDirIn("/w/a", "", exists), "/w/a", "Pi runs at the root");
+	assert.equal(openDirIn("/w/a", undefined, exists), "/w/a", "Pi runs outside this repository");
+});
+
+test("real filesystem: a symlinked cwd maps into the worktree, and a file is not a directory to open", async (t) => {
+	const { root, main } = repo(t);
+	const link = join(root, "link");
+	symlinkSync(main, link);
+	const top = await toplevelOf(realGit, join(link, "src"));
+	assert.equal(top, main, "git answers with the resolved path");
+	assert.equal(subdirWithin(main, join(link, "src")), "src");
+	mkdirSync(join(main, "pkg", "inner"), { recursive: true });
+	assert.equal(openDirIn(main, join("pkg", "inner")), join(main, "pkg", "inner"));
+	assert.equal(openDirIn(main, join("src", "a.ts")), main, "a file with that name is not opened as a directory");
 });
 
 test("real git: worktrees, toplevel from a deleted folder, branch existence, dirty marks", async (t) => {
