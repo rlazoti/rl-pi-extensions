@@ -16,6 +16,8 @@ export type Split = (typeof SPLITS)[number];
 export interface Config {
 	/** Shell command run in the worktree. Simple commands can use `{dir}`, `{worktree}`, `{branch}`, and `{repo}` as arguments. */
 	command: string;
+	/** Shell command `/inspect-changes` runs, to review a worktree's changes. Same placeholders and working directory as `command`. */
+	changesCommand: string;
 	mode: Mode;
 	/** Shell that runs `command`. Unset: `$SHELL`, else /bin/sh. */
 	shell?: string;
@@ -31,6 +33,7 @@ export interface Config {
 
 export const DEFAULT_CONFIG: Config = {
 	command: "et .",
+	changesCommand: "et --eval '(magit-status)'",
 	mode: "takeover",
 	interactive: true,
 	tmux: { split: "right" },
@@ -61,6 +64,10 @@ export function parseConfig(raw: unknown): Loaded {
 	if (raw.command !== undefined) {
 		if (typeof raw.command === "string" && raw.command.trim() !== "") config.command = raw.command;
 		else problems.push("`command` must be a non-empty string");
+	}
+	if (raw.changesCommand !== undefined) {
+		if (typeof raw.changesCommand === "string" && raw.changesCommand.trim() !== "") config.changesCommand = raw.changesCommand;
+		else problems.push("`changesCommand` must be a non-empty string");
 	}
 	if (raw.mode !== undefined) {
 		if (typeof raw.mode === "string" && (MODES as readonly string[]).includes(raw.mode)) config.mode = raw.mode as Mode;

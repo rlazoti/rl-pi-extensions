@@ -113,7 +113,7 @@ extensions/
 │   └── README.md                   # Storage matrix, clearing modes, limits
 ├── open-worktree/
 │   ├── index.ts                    # Entry point (re-exports implementation)
-│   ├── implementation.ts           # /inspect + ctrl+alt+e, picker via ctx.ui.select, runs the launch plan
+│   ├── implementation.ts           # /inspect + ctrl+alt+e, /inspect-changes + ctrl+alt+g, picker via ctx.ui.select, runs the launch plan
 │   ├── infer.ts                    # Pure: session tool calls → worked-in dirs + latest branch intent
 │   ├── worktrees.ts                # git worktree list parser, guess choice, refuse rule (injected git runner)
 │   ├── config.ts launch.ts         # open-worktree.json; pure launch plan (takeover/tmux/background)

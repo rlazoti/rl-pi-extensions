@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { COMMAND, createExtension, SHORTCUT, worktreeLabel, type Deps, type TerminalResult } from "./implementation.ts";
+import {
+	CHANGES_COMMAND, CHANGES_SHORTCUT, COMMAND, createExtension, SHORTCUT, worktreeLabel, type Deps, type TerminalResult,
+} from "./implementation.ts";
 import type { ReclaimOutcome } from "./terminal.ts";
 import type { GitRunner } from "./worktrees.ts";
 
@@ -51,8 +53,13 @@ function session(...commands: string[]): SessionEntry[] {
 	return entries;
 }
 
+type Via = "command" | "shortcut" | "changes" | "changes-shortcut";
+const VIA_NAME: Record<Via, string> = {
+	command: COMMAND, shortcut: SHORTCUT, changes: CHANGES_COMMAND, "changes-shortcut": CHANGES_SHORTCUT,
+};
+
 interface Harness {
-	run: (via?: "command" | "shortcut") => Promise<void>;
+	run: (via?: Via) => Promise<void>;
 	notes: Array<{ message: string; level: string }>;
 	selects: string[][];
 	titles: string[];
@@ -87,11 +94,11 @@ function harness(options: {
 		exec: async () => { throw new Error("pi.exec must not be reached in these tests"); },
 		registerCommand: (name: string, command: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
 			h.registered.commands.push(name);
-			handlers.command = (ctx) => command.handler("", ctx);
+			handlers[name] = (ctx) => command.handler("", ctx);
 		},
 		registerShortcut: (key: string, shortcut: { handler: (ctx: ExtensionContext) => Promise<void> }) => {
 			h.registered.shortcuts.push(key);
-			handlers.shortcut = shortcut.handler;
+			handlers[key] = shortcut.handler;
 		},
 	} as unknown as ExtensionAPI;
 
@@ -151,7 +158,7 @@ function harness(options: {
 		},
 	} as unknown as ExtensionContext;
 	h.run = async (via = "command") => {
-		const handler = handlers[via];
+		const handler = handlers[VIA_NAME[via]];
 		assert.ok(handler, `${via} registered`);
 		await handler(ctx);
 	};
@@ -161,12 +168,63 @@ function harness(options: {
 test("registers /inspect and ctrl+alt+e, both doing the same thing", async (t) => {
 	const { main } = repo(t);
 	const h = harness({ cwd: main });
-	assert.deepEqual(h.registered, { commands: [COMMAND], shortcuts: [SHORTCUT] });
+	assert.deepEqual(h.registered, { commands: [COMMAND, CHANGES_COMMAND], shortcuts: [SHORTCUT, CHANGES_SHORTCUT] });
 	assert.equal(COMMAND, "inspect");
 	assert.equal(SHORTCUT, "ctrl+alt+e");
 	await h.run("shortcut");
 	await h.run("command");
 	assert.equal(h.terminal.length, 2);
+	assert.deepEqual(h.terminal.map((call) => call.args.at(-1)), ["et .", "et ."]);
+});
+
+test("/inspect-changes and ctrl+alt+g run changesCommand (magit-status by default) in the same worktree", async (t) => {
+	const { main } = repo(t);
+	assert.equal(CHANGES_COMMAND, "inspect-changes");
+	assert.equal(CHANGES_SHORTCUT, "ctrl+alt+g");
+	const h = harness({ cwd: join(main, "src") });
+	await h.run("changes");
+	await h.run("changes-shortcut");
+	assert.deepEqual(h.terminal, [
+		{ file: "/bin/zsh", args: ["+m", "-ic", "et --eval '(magit-status)'"], cwd: join(main, "src") },
+		{ file: "/bin/zsh", args: ["+m", "-ic", "et --eval '(magit-status)'"], cwd: join(main, "src") },
+	]);
+	assert.match(h.notes[0]?.message ?? "", /^open-worktree: reviewing changes in main {2}\S+$/, "no subdirectory suffix: magit shows the whole repository");
+
+	const configured = harness({ cwd: main, config: { command: "code .", changesCommand: "tig status" } });
+	await configured.run("changes");
+	await configured.run("command");
+	assert.deepEqual(configured.terminal.map((call) => call.args.at(-1)), ["tig status", "code ."], "each action keeps its own command");
+});
+
+test("/inspect-changes uses the same guess and picker, with its own title", async (t) => {
+	const { root, main, git } = repo(t);
+	const fix = join(root, "wt");
+	git(main, "worktree", "add", "--quiet", "-b", "fix", fix);
+	const h = harness({ cwd: main, entries: session(`cd ${fix} && git status`) });
+	await h.run("changes");
+	assert.deepEqual(h.titles, ["Review changes in which worktree?"]);
+	assert.match(h.selects[0]?.[0] ?? "", /^fix .*← last touched$/);
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [fix]);
+});
+
+test("/inspect-changes outside any git repository refuses instead of opening Pi's cwd", async (t) => {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pi-open-worktree-norepo-")));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const h = harness({ cwd: dir });
+	await h.run("changes");
+	assert.deepEqual(h.terminal, []);
+	assert.deepEqual(h.tuiLog, [], "the screen is never taken over");
+	assert.equal(h.notes[0]?.level, "warning");
+	assert.match(h.notes[0]?.message ?? "", /no git worktree found for this session, so there are no changes to review/);
+});
+
+test("/inspect-changes still refuses a branch that has no worktree", async (t) => {
+	const { main, git } = repo(t);
+	git(main, "branch", "fix-abc");
+	const h = harness({ cwd: main, entries: session("git switch -c fix-abc") });
+	await h.run("changes");
+	assert.deepEqual(h.terminal, []);
+	assert.match(h.notes[0]?.message ?? "", /fix-abc is not checked out in any worktree/);
 });
 
 test("one worktree: no picker, takeover runs `et .` through the interactive shell in the repo", async (t) => {

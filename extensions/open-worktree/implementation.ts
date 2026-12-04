@@ -14,10 +14,18 @@ import {
  * /inspect and ctrl+alt+e: open the configured command in the worktree this
  * session worked in. Pi's cwd never moves, so the target is inferred from the
  * session's tool calls and confirmed in a picker when there is a choice.
+ *
+ * /inspect-changes and ctrl+alt+g: the same worktree, opened with
+ * `changesCommand` (magit-status by default) to review what changed there.
  */
 
 export const COMMAND = "inspect";
 export const SHORTCUT = "ctrl+alt+e";
+export const CHANGES_COMMAND = "inspect-changes";
+export const CHANGES_SHORTCUT = "ctrl+alt+g";
+
+/** What a press asks for: browse the files, or review the changes. */
+type Action = "files" | "changes";
 const PREFIX = "open-worktree";
 /** How many inferred directories to resolve with git before giving up on older ones. */
 const CANDIDATE_LIMIT = 25;
@@ -177,7 +185,7 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 			if (started.error) notify(ctx, `could not start ${display(plan.file)}: ${display(started.error.message)}`, "warning");
 		}
 
-		async function run(ctx: ExtensionContext): Promise<void> {
+		async function run(ctx: ExtensionContext, action: Action): Promise<void> {
 			if (running) return;
 			if (!ctx.hasUI) return;
 			running = true;
@@ -189,8 +197,9 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 				const home = deps.home();
 				const launchEnv = { tmux: env.TMUX, tmuxPane: env.TMUX_PANE, shell: env.SHELL };
 
+				const command = action === "changes" ? config.changesCommand : config.command;
 				const launch = async (target: Target) => {
-					const plan = planLaunch(config, target, launchEnv);
+					const plan = planLaunch({ ...config, command }, target, launchEnv);
 					if ("error" in plan) notify(ctx, plan.error, "warning");
 					else await execute(ctx, plan);
 				};
@@ -204,6 +213,10 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 				const cwdTop = await toplevelOf(git, ctx.cwd);
 				const repoDir = candidateTops[0] ?? cwdTop;
 				if (!repoDir) {
+					if (action === "changes") {
+						notify(ctx, "no git worktree found for this session, so there are no changes to review", "warning");
+						return;
+					}
 					notify(ctx, `no git worktree found for this session; opening ${display(tildify(ctx.cwd, home))}`);
 					await launch({ dir: ctx.cwd });
 					return;
@@ -250,7 +263,9 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 				if (all.length > 1) {
 					const ordered = [guess, ...all.filter((worktree) => worktree.path !== guess.path)];
 					const labels = ordered.map((worktree) => worktreeLabel(worktree, home, worktree.path === guess.path));
-					const title = subdir ? `Open which worktree? Opens ${display(subdir)} where it exists.` : "Open which worktree?";
+					const title = action === "changes"
+						? "Review changes in which worktree?"
+						: subdir ? `Open which worktree? Opens ${display(subdir)} where it exists.` : "Open which worktree?";
 					const picked = await ctx.ui.select(title, labels);
 					if (picked === undefined) return;
 					const index = labels.indexOf(picked);
@@ -261,7 +276,8 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 				const dir = contains(cwdWorktrees, chosen.path) ? openDirIn(chosen.path, subdir) : chosen.path;
 				if (all.length <= 1) {
 					const inside = dir === chosen.path ? "" : ` in ${display(subdir ?? "")}`;
-					notify(ctx, `opening ${worktreeLabel(guess, home, false)}${inside}`);
+					const verb = action === "changes" ? "reviewing changes in" : "opening";
+					notify(ctx, `${verb} ${worktreeLabel(guess, home, false)}${action === "changes" ? "" : inside}`);
 				}
 				const repo = (repoWorktrees.some((worktree) => worktree.path === chosen.path) ? repoWorktrees : otherWorktrees)[0]?.path;
 				await launch({ dir, worktree: chosen.path, branch: chosen.branch, repo });
@@ -274,11 +290,19 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 
 		pi.registerCommand(COMMAND, {
 			description: "Open the configured editor in the worktree this session worked in",
-			handler: async (_args, ctx) => run(ctx),
+			handler: async (_args, ctx) => run(ctx, "files"),
 		});
 		pi.registerShortcut(SHORTCUT, {
 			description: "Open the session's worktree in the configured editor",
-			handler: async (ctx) => run(ctx),
+			handler: async (ctx) => run(ctx, "files"),
+		});
+		pi.registerCommand(CHANGES_COMMAND, {
+			description: "Review the changes in the worktree this session worked in (changesCommand, magit-status by default)",
+			handler: async (_args, ctx) => run(ctx, "changes"),
+		});
+		pi.registerShortcut(CHANGES_SHORTCUT, {
+			description: "Review the session's worktree changes",
+			handler: async (ctx) => run(ctx, "changes"),
 		});
 	};
 }

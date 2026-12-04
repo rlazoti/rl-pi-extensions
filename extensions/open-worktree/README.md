@@ -4,6 +4,8 @@
 
 Pi's working directory never moves. When the agent does its work on another branch or in another worktree (`git worktree add -b fix-abc ../test-fix-abc`, `cd ../test-fix-abc && …`), a new tmux pane still opens in the original checkout. This extension reads the session back to find where the work happened and opens the configured command there.
 
+`/inspect-changes` (or `ctrl+alt+g`) opens the same worktree to **review its changes**: it runs `changesCommand`, which is magit-status by default.
+
 Enable **open-worktree** in `/rl-extensions`, then `/reload`.
 
 ## How it picks the worktree
@@ -20,6 +22,10 @@ A worktree always has its branch checked out, so "worktree + branch" is just a d
 
 **Which folder in it.** If Pi runs in a subdirectory of its worktree, the editor opens at that same subdirectory in the chosen worktree. In a monorepo the root is rarely where the session lives: Pi started in `~/world/trees/root/src/areas/platforms/banking` opens `areas/platforms/banking`, not `src/`. If you pick a sibling worktree, the same subdirectory opens there when it exists. If it does not exist there (an uncommitted folder, a sparse checkout), the worktree's root opens. The picker title and the notice name the subdirectory. A worktree of another repository always opens at its root, because Pi's place has no meaning there.
 
+## Reviewing changes
+
+`/inspect-changes` picks the worktree exactly like `/inspect`: the same guess, picker and refusal, and the same working directory. Only the command differs, and the picker asks *Review changes in which worktree?*. Outside any git repository it refuses with a warning, where `/inspect` would open Pi's directory, because there is nothing to review.
+
 ## Configuration
 
 `~/.pi/agent/open-worktree.json`. Every field is optional. These are the defaults:
@@ -27,6 +33,7 @@ A worktree always has its branch checked out, so "worktree + branch" is just a d
 ```json
 {
   "command": "et .",
+  "changesCommand": "et --eval '(magit-status)'",
   "mode": "takeover",
   "interactive": true,
   "tmux": { "split": "right" }
@@ -36,6 +43,7 @@ A worktree always has its branch checked out, so "worktree + branch" is just a d
 | Field | Meaning |
 |---|---|
 | `command` | Shell command. Its working directory is the folder opened (see *Which folder in it*). In a simple command, `{dir}`, `{worktree}`, `{branch}`, and `{repo}` pass that folder, the worktree's root, the branch name, and the main worktree path as arguments. |
+| `changesCommand` | Shell command for `/inspect-changes`. Same working directory, placeholders and `mode` as `command`. The default starts Emacs in magit-status for the worktree's repository. |
 | `mode` | `takeover`: pause Pi's screen, run the command in this terminal, come back when it exits (like `ctrl+g`). `tmux-split`: new pane next to Pi's. `tmux-window`: new window after Pi's. `background`: start it detached and return at once, for GUI clients. |
 | `shell` | Absolute path of the shell that runs `command`. Defaults to `$SHELL`, else `/bin/sh`. |
 | `interactive` | Run the shell with `-ic`, so aliases and functions from your rc files work (`et` is a zsh alias). Set `false` for a faster plain `-c` when the command is a real program. |
@@ -50,6 +58,10 @@ Examples:
 
 ```json
 { "command": "et .", "mode": "tmux-split", "tmux": { "split": "below", "size": "60%" } }
+```
+
+```json
+{ "changesCommand": "tig status" }
 ```
 
 In a simple command, use a placeholder as a complete argument (`{dir}` or `"{dir}"`) or as an option value (`--path={dir}`). Use a POSIX-compatible shell for these commands. If a command with placeholders uses pipes, redirection, shell expansions, or other shell syntax, `/inspect` warns and does not run it. For a complex command, use a script and pass the placeholders as arguments to that script.
@@ -67,6 +79,7 @@ Takeover guards against this twice:
 
 ## Limits
 
+- `emacsclient --eval` runs in the Emacs server's directory, not the worktree, so `emacsclient -nw --eval '(magit-status)'` reviews whatever repository the server is in. The folder would have to be inside the elisp (`(magit-status "{dir}")`), and a placeholder inside a quoted string is refused. Use `emacs`/`et`, or a script that receives `{dir}` as an argument.
 - The tmux modes need Pi to be running inside tmux, and say so otherwise. They never fall back to another mode.
 - `takeover` needs Pi's terminal UI. In RPC mode, use a tmux mode or `background`.
 - With job control off, `ctrl+z` inside the command suspends Pi along with it, the same as in Pi's own `ctrl+g` editor. `fg` brings both back.
