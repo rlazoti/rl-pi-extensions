@@ -222,7 +222,7 @@ function gitSignals(args: Word[], base: string, out: Signal[]): void {
 		const dir = positional[0] ? at(gitBase, positional[0]) : undefined;
 		if (!dir) return;
 		out.push({ type: "dir", dir });
-		if (branch) out.push({ type: "branch", branch, dir });
+		if (branch) out.push({ type: "branch", branch, dir: gitBase });
 		return;
 	}
 

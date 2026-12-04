@@ -31,19 +31,19 @@ export interface Worktree {
 	dirty?: boolean;
 }
 
-/** Parse `git worktree list --porcelain`. Blank lines separate records. */
+/** Parse `git worktree list --porcelain -z`. An empty field separates records. */
 export function parseWorktreeList(porcelain: string): Worktree[] {
 	const out: Worktree[] = [];
 	let current: Worktree | undefined;
-	for (const line of porcelain.split("\n")) {
-		if (line === "") {
+	for (const field of porcelain.split("\0")) {
+		if (field === "") {
 			if (current) out.push(current);
 			current = undefined;
 			continue;
 		}
-		const space = line.indexOf(" ");
-		const key = space === -1 ? line : line.slice(0, space);
-		const value = space === -1 ? "" : line.slice(space + 1);
+		const space = field.indexOf(" ");
+		const key = space === -1 ? field : field.slice(0, space);
+		const value = space === -1 ? "" : field.slice(space + 1);
 		if (key === "worktree") {
 			if (current) out.push(current);
 			current = { path: value, detached: false, bare: false, locked: false, prunable: false };
@@ -77,13 +77,14 @@ export async function toplevelOf(git: GitRunner, dir: string, exists?: (path: st
 	if (!start) return undefined;
 	const result = await git(["rev-parse", "--show-toplevel"], start);
 	if (result.code !== 0) return undefined;
-	const top = result.stdout.trim();
+	// Git writes the path verbatim and appends one newline.
+	const top = result.stdout.endsWith("\n") ? result.stdout.slice(0, -1) : result.stdout;
 	return top === "" ? undefined : top;
 }
 
 /** Every worktree of the repository containing `dir`, without the bare entry. */
 export async function listWorktrees(git: GitRunner, dir: string): Promise<Worktree[]> {
-	const result = await git(["worktree", "list", "--porcelain"], dir);
+	const result = await git(["worktree", "list", "--porcelain", "-z"], dir);
 	if (result.code !== 0) throw new Error(`git worktree list failed: ${result.stderr.trim() || `exit ${result.code}`}`);
 	return parseWorktreeList(result.stdout).filter((worktree) => !worktree.bare);
 }
@@ -132,16 +133,14 @@ export function refusal(intent: BranchIntent | undefined, worktrees: readonly Wo
 export function chooseGuess(
 	worktrees: readonly Worktree[],
 	candidateTops: readonly string[],
-	intent: BranchIntent | undefined,
+	branchPath: string | undefined,
 	cwdTop: string | undefined,
 ): Worktree | undefined {
 	for (const top of candidateTops) {
 		const match = worktrees.find((worktree) => worktree.path === top);
 		if (match) return match;
 	}
-	if (intent) {
-		const match = worktrees.find((worktree) => worktree.branch === intent.branch);
-		if (match) return match;
-	}
-	return worktrees.find((worktree) => worktree.path === cwdTop) ?? worktrees[0];
+	return worktrees.find((worktree) => worktree.path === branchPath)
+		?? worktrees.find((worktree) => worktree.path === cwdTop)
+		?? worktrees[0];
 }

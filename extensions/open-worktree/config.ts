@@ -14,7 +14,7 @@ export const SPLITS = ["right", "below"] as const;
 export type Split = (typeof SPLITS)[number];
 
 export interface Config {
-	/** Shell command run with its working directory set to the worktree. `{dir}`, `{branch}`, `{repo}` are substituted, quoted. */
+	/** Shell command run in the worktree. Simple commands can use `{dir}`, `{branch}`, and `{repo}` as arguments. */
 	command: string;
 	mode: Mode;
 	/** Shell that runs `command`. Unset: `$SHELL`, else /bin/sh. */

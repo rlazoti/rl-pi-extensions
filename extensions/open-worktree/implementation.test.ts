@@ -195,6 +195,16 @@ test("the example from the request: worktree added on fix-abc is preselected and
 	assert.deepEqual(h.terminal.map((call) => call.cwd), [fix]);
 });
 
+test("a path with a newline stays intact when selected and launched", async (t) => {
+	const { root, main, git } = repo(t);
+	const odd = join(root, "line\nbreak ");
+	git(main, "worktree", "add", "--quiet", "-b", "odd", odd);
+	const h = harness({ cwd: main, entries: session(`cd '${odd}'`) });
+	await h.run();
+	assert.match(h.selects[0]?.[0] ?? "", /line\\nbreak .*← last touched/);
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [odd]);
+});
+
 test("picking another worktree opens that one; Esc opens nothing", async (t) => {
 	const { root, main, git } = repo(t);
 	const fix = join(root, "wt");
@@ -229,6 +239,42 @@ test("no refusal when the branch is checked out where the session left it", asyn
 	const h = harness({ cwd: main, entries: session("git switch -c fix-abc") });
 	await h.run();
 	assert.deepEqual(h.terminal.map((call) => call.cwd), [main]);
+});
+
+test("same-named branch in the worked-in repository cannot cause a false refusal", async (t) => {
+	const { main, git } = repo(t);
+	const { main: other, git: otherGit } = repo(t);
+	git(main, "switch", "--quiet", "-c", "topic");
+	otherGit(other, "branch", "topic");
+	const h = harness({ cwd: main, entries: session(`cd '${other}' && npm test`, "git switch topic") });
+	await h.run();
+	assert.equal(h.selects.length, 1);
+	assert.deepEqual(h.terminal.map((call) => call.cwd), [other]);
+	assert.deepEqual(h.notes, []);
+});
+
+test("a branch missing its worktree in the source repository still refuses", async (t) => {
+	const { main, git } = repo(t);
+	const { main: other, git: otherGit } = repo(t);
+	git(main, "branch", "topic");
+	otherGit(other, "switch", "--quiet", "-c", "topic");
+	const h = harness({ cwd: main, entries: session("git switch -c topic", `cd '${other}' && npm test`) });
+	await h.run();
+	assert.deepEqual(h.selects, []);
+	assert.deepEqual(h.terminal, []);
+	assert.match(h.notes[0]?.message ?? "", /Branch topic is not checked out/);
+	assert.ok(h.notes[0]?.message.includes(main));
+});
+
+test("a removed worktree still attributes its branch to the source repository", async (t) => {
+	const { main, root, git } = repo(t);
+	const removed = join(root, "removed");
+	git(main, "worktree", "add", "--quiet", "-b", "topic", removed);
+	git(main, "worktree", "remove", removed);
+	const h = harness({ cwd: main, entries: session("git worktree add -b topic ../removed") });
+	await h.run();
+	assert.deepEqual(h.terminal, []);
+	assert.match(h.notes[0]?.message ?? "", /Branch topic is not checked out/);
 });
 
 test("takeover restores the screen even when the program cannot start, and reports why", async (t) => {

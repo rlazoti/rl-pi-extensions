@@ -44,14 +44,14 @@ test("parseWorktreeList: branch, detached, bare, locked (with reason), prunable"
 		"worktree /r/test", "HEAD 1111111111111111111111111111111111111111", "branch refs/heads/main", "",
 		"worktree /r/fix", "HEAD 2222222222222222222222222222222222222222", "branch refs/heads/feature/fix-abc", "locked busy", "",
 		"worktree /r/old", "HEAD 3333333333333333333333333333333333333333", "detached", "prunable gitdir file points to non-existent location", "",
-	].join("\n");
+	].join("\0");
 	assert.deepEqual(parseWorktreeList(porcelain), [
 		wt("/r/bare", { bare: true }),
 		wt("/r/test", { branch: "main" }),
 		wt("/r/fix", { branch: "feature/fix-abc", locked: true }),
 		wt("/r/old", { detached: true, prunable: true }),
 	]);
-	assert.deepEqual(parseWorktreeList("worktree /a b\nbranch refs/heads/x"), [wt("/a b", { branch: "x" })], "no trailing blank line, space in path");
+	assert.deepEqual(parseWorktreeList("worktree /a b\0branch refs/heads/x\0\0"), [wt("/a b", { branch: "x" })], "space in path");
 	assert.deepEqual(parseWorktreeList(""), []);
 });
 
@@ -74,8 +74,8 @@ test("refusal: only when the branch exists here and no worktree has it", () => {
 test("chooseGuess: newest worked-in worktree, then the intent's branch, then Pi's cwd", () => {
 	const worktrees = [wt("/r/test", { branch: "main" }), wt("/r/fix", { branch: "fix-abc" }), wt("/r/other", { branch: "o" })];
 	assert.equal(chooseGuess(worktrees, ["/elsewhere", "/r/other", "/r/fix"], undefined, "/r/test")?.path, "/r/other");
-	assert.equal(chooseGuess(worktrees, ["/elsewhere"], { branch: "fix-abc", dir: "/r/test" }, "/r/test")?.path, "/r/fix");
-	assert.equal(chooseGuess(worktrees, [], { branch: "nope", dir: "/r/test" }, "/r/test")?.path, "/r/test");
+	assert.equal(chooseGuess(worktrees, ["/elsewhere"], "/r/fix", "/r/test")?.path, "/r/fix");
+	assert.equal(chooseGuess(worktrees, [], "/elsewhere", "/r/test")?.path, "/r/test");
 	assert.equal(chooseGuess(worktrees, [], undefined, undefined)?.path, "/r/test", "falls back to the first");
 	assert.equal(chooseGuess([], [], undefined, undefined), undefined);
 });
@@ -103,6 +103,14 @@ test("real git: worktrees, toplevel from a deleted folder, branch existence, dir
 	writeFileSync(join(fix, "new.ts"), "x\n");
 	const marked = await markDirty(realGit, list);
 	assert.deepEqual(marked.map((w) => w.dirty), [false, true], "an untracked file makes it dirty");
+});
+
+test("Git discovery preserves newlines and trailing whitespace in paths", async (t) => {
+	const { root, main, git } = repo(t);
+	const odd = join(root, "line\nbreak \t");
+	git(main, "worktree", "add", "--quiet", "-b", "odd", odd);
+	assert.equal(await toplevelOf(realGit, odd), odd);
+	assert.deepEqual((await listWorktrees(realGit, main)).map((worktree) => worktree.path), [main, odd]);
 });
 
 test("markDirty: an unanswered or failed status stays unknown", async () => {

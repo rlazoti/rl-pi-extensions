@@ -14,7 +14,7 @@ Enable **open-worktree** in `/rl-extensions`, then `/reload`.
 
    The first one inside a git worktree wins. With no such call, it uses Pi's own working directory. Nested calls (codemode) count too. `read` does not, because reading a file is not working in it.
 2. **Confirm.** If the repository has more than one worktree, a picker lists them all: branch, path, `modified` when there are uncommitted changes, and `← last touched` on the guess, which is listed first. Enter opens it, Esc opens nothing. If the work happened in another repository, Pi's own repository's worktrees are listed too. With one worktree there is no picker, only a one-line notice.
-3. **Refuse.** If the session's latest branch (from `git checkout -b`, `git switch -c`, `git switch <branch>`, or `git worktree add -b`) exists but is not checked out in any worktree, nothing opens. You get a message saying which branch and how to check it out. It never creates a worktree or switches a branch for you.
+3. **Refuse.** Check the session's latest branch (from `git checkout -b`, `git switch -c`, `git switch <branch>`, or `git worktree add -b`) in the repository where that command ran. If the branch exists there but has no available worktree, nothing opens. You get a message saying which branch and how to check it out. It never creates a worktree or switches a branch for you.
 
 A worktree always has its branch checked out, so "worktree + branch" is just a directory.
 
@@ -33,7 +33,7 @@ A worktree always has its branch checked out, so "worktree + branch" is just a d
 
 | Field | Meaning |
 |---|---|
-| `command` | Shell command, run with its working directory set to the worktree. `{dir}`, `{branch}`, `{repo}` are replaced with shell-quoted values (`{repo}` is the main worktree). |
+| `command` | Shell command. Its working directory is the selected worktree. In a simple command, `{dir}`, `{branch}`, and `{repo}` pass the worktree path, branch name, and main worktree path as arguments. |
 | `mode` | `takeover`: pause Pi's screen, run the command in this terminal, come back when it exits (like `ctrl+g`). `tmux-split`: new pane next to Pi's. `tmux-window`: new window after Pi's. `background`: start it detached and return at once, for GUI clients. |
 | `shell` | Absolute path of the shell that runs `command`. Defaults to `$SHELL`, else `/bin/sh`. |
 | `interactive` | Run the shell with `-ic`, so aliases and functions from your rc files work (`et` is a zsh alias). Set `false` for a faster plain `-c` when the command is a real program. |
@@ -49,6 +49,8 @@ Examples:
 ```json
 { "command": "et .", "mode": "tmux-split", "tmux": { "split": "below", "size": "60%" } }
 ```
+
+In a simple command, use a placeholder as a complete argument (`{dir}` or `"{dir}"`) or as an option value (`--path={dir}`). Use a POSIX-compatible shell for these commands. If a command with placeholders uses pipes, redirection, shell expansions, or other shell syntax, `/inspect` warns and does not run it. For a complex command, use a script and pass the placeholders as arguments to that script.
 
 A bad field falls back to its default, with one warning that names it. The warning is not repeated on every press. A missing file means the defaults.
 

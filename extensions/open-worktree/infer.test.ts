@@ -116,7 +116,7 @@ test("git -C is cumulative and survives global options", () => {
 test("git worktree add: its path, and its new branch when -b/-B names one", () => {
 	assert.deepEqual(signalsFromCommand("git worktree add -b fix-abc ../test-fix-abc main", CWD, HOME), [
 		{ type: "dir", dir: "/work/test-fix-abc" },
-		{ type: "branch", branch: "fix-abc", dir: "/work/test-fix-abc" },
+		{ type: "branch", branch: "fix-abc", dir: CWD },
 	]);
 	assert.deepEqual(signalsFromCommand("git -C /repo worktree add --lock --reason 'x y' ../wt", CWD, HOME), [
 		{ type: "dir", dir: "/repo" },

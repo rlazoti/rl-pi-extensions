@@ -20,6 +20,24 @@ test("expandCommand: known placeholders quoted, unknown left, missing value empt
 	assert.equal(expandCommand("x {repo} {other}", { dir: "/a" }), "x '' {other}");
 });
 
+test("quoted and bare placeholders both deliver exactly one literal argument", () => {
+	const dir = "/a b/it's/$HOME/line\nbreak";
+	for (const template of ['printf %s {dir}', 'printf %s "{dir}"', "printf %s '{dir}'", 'printf %s --path="{dir}"']) {
+		const plan = planLaunch({ ...DEFAULT_CONFIG, command: template, interactive: false }, { dir }, { shell: "/bin/sh" });
+		assert.ok(!("error" in plan) && plan.kind === "takeover", template);
+		const out = execFileSync(plan.file, plan.args, { encoding: "utf8" });
+		assert.equal(out, template.includes("--path=") ? `--path=${dir}` : dir, template);
+	}
+});
+
+test("placeholders in shell syntax outside simple arguments are refused", () => {
+	for (const command of ['printf %s "prefix {dir}"', 'printf %s \\{dir}', 'printf %s "$({dir})"', 'echo x | echo {dir}', 'echo x # {dir}', '{dir} .']) {
+		const plan = planLaunch({ ...DEFAULT_CONFIG, command }, { dir: "/a" }, {});
+		assert.ok("error" in plan, command);
+		assert.match(plan.error, /placeholder/);
+	}
+});
+
 const target = { dir: "/r/fix", branch: "fix", repo: "/r/test" };
 const zsh = { shell: "/bin/zsh" };
 

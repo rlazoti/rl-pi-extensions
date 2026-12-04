@@ -209,22 +209,32 @@ export function createExtension(overrides: Partial<Deps> = {}) {
 				}
 
 				const repoWorktrees = await listWorktrees(git, repoDir);
+				const contains = (worktrees: Worktree[], top: string) => worktrees.some((worktree) => worktree.path === top);
+				const openable = (worktrees: Worktree[]) => worktrees.filter((worktree) => !worktree.prunable);
+				let branchPath: string | undefined;
+				let branchWorktrees: Worktree[] = [];
 				if (inference.branch) {
-					const exists = await branchExists(git, repoDir, inference.branch.branch);
-					const refused = refusal(inference.branch, repoWorktrees, exists);
-					if (refused) {
-						notify(ctx, display(refused, 400), "warning");
-						return;
+					const intent = inference.branch;
+					const branchTop = intent.dir === ctx.cwd ? cwdTop : await toplevelOf(git, intent.dir);
+					if (branchTop) {
+						branchWorktrees = contains(repoWorktrees, branchTop) ? repoWorktrees : await listWorktrees(git, branchTop);
+						const available = openable(branchWorktrees);
+						const exists = await branchExists(git, branchTop, intent.branch);
+						const refused = refusal(intent, available, exists);
+						if (refused) {
+							notify(ctx, display(refused, 400), "warning");
+							return;
+						}
+						branchPath = available.find((worktree) => worktree.branch === intent.branch)?.path;
 					}
 				}
 				// Pi's own repository too, when the work happened in another one.
 				let otherWorktrees: Worktree[] = [];
-				if (cwdTop && !repoWorktrees.some((worktree) => worktree.path === cwdTop)) {
-					otherWorktrees = await listWorktrees(git, cwdTop).catch(() => []);
+				if (cwdTop && !contains(repoWorktrees, cwdTop)) {
+					otherWorktrees = contains(branchWorktrees, cwdTop) ? branchWorktrees : await listWorktrees(git, cwdTop).catch(() => []);
 				}
-				const openable = (worktrees: Worktree[]) => worktrees.filter((worktree) => !worktree.prunable);
 				const all = await markDirty(git, [...openable(repoWorktrees), ...openable(otherWorktrees)]);
-				const guess = chooseGuess(all, candidateTops, inference.branch, cwdTop);
+				const guess = chooseGuess(all, candidateTops, branchPath, cwdTop);
 				if (!guess) {
 					notify(ctx, "the repository has no worktree that can be opened", "warning");
 					return;

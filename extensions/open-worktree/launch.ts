@@ -25,14 +25,34 @@ export function shellQuote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/**
- * Substitute `{dir}`, `{branch}`, `{repo}` with shell-quoted values. Unknown
- * names are left alone, so a command with literal braces keeps working. A
- * placeholder with no value (detached HEAD has no branch) becomes `''`.
- */
-export function expandCommand(template: string, target: Target): string {
+const PLACEHOLDER = /\{(dir|branch|repo)\}/;
+const PLACEHOLDER_ERROR = "use a placeholder only as an argument or --option=value in a simple command (for example, emacsclient -n {dir})";
+
+/** Quote data only where it will become a shell argument. Do not try to rewrite shell programs. */
+export function expandCommand(template: string, target: Target): string | { error: string } {
+	if (!PLACEHOLDER.test(template)) return template;
 	const values: Record<string, string | undefined> = { dir: target.dir, branch: target.branch, repo: target.repo };
-	return template.replace(/\{(dir|branch|repo)\}/g, (_match, name: string) => shellQuote(values[name] ?? ""));
+	const word = /(?:(--[A-Za-z0-9_-]+=)?(['"]?)\{(dir|branch|repo)\}\2|[A-Za-z0-9_./%+,:@={}~-]+|'[^'\\\r\n]*'|"[^"\\$`\r\n]*")(?=[ \t]|$)/y;
+	const spaces = /[ \t]*/y;
+	let command = "";
+	let cursor = 0;
+	let first = true;
+	while (cursor < template.length) {
+		spaces.lastIndex = cursor;
+		command += spaces.exec(template)?.[0] ?? "";
+		cursor = spaces.lastIndex;
+		if (cursor === template.length) break;
+		word.lastIndex = cursor;
+		const match = word.exec(template);
+		if (!match) return { error: PLACEHOLDER_ERROR };
+		const [token, option, , name] = match;
+		if (name && !first) command += `${option ?? ""}${shellQuote(values[name] ?? "")}`;
+		else if (!PLACEHOLDER.test(token)) command += token;
+		else return { error: PLACEHOLDER_ERROR };
+		first = false;
+		cursor = word.lastIndex;
+	}
+	return command;
 }
 
 export interface LaunchEnv {
@@ -66,6 +86,7 @@ export function takeoverShellArgs(shell: string, command: string, interactive: b
 
 export function planLaunch(config: Config, target: Target, env: LaunchEnv): LaunchPlan | { error: string } {
 	const command = expandCommand(config.command, target);
+	if (typeof command !== "string") return command;
 	const cwd = target.dir;
 	const shell = config.shell ?? (env.shell || "/bin/sh");
 	// Interactive so aliases and functions from the rc files resolve: `et` is
