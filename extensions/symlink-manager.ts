@@ -105,6 +105,14 @@ export function getAvailableExtensions(monorepoRoot: string): ExtensionDescripto
 			path: join(monorepoRoot, "extensions", "tmux-feedback"),
 		},
 		{
+			name: "rex-feedback",
+			label: "rex-feedback",
+			// The pair of tmux-feedback; the guard makes them one owner of
+			// /feedback-* at a time, so the picker description names the host.
+			description: "Inline feedback for Rex scrollback selection (the tmux-feedback workflow inside Rex)",
+			path: join(monorepoRoot, "extensions", "rex-feedback"),
+		},
+		{
 			name: "session-banner",
 			label: "session-banner",
 			description: "Colored banner + auto-naming for Pi sessions",

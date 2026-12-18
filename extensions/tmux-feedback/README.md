@@ -74,6 +74,7 @@ The extension bridges tmux copy-mode and pi's extension API:
 - The `Y` binding targets the current tmux pane. Use it from the pane where pi is running.
 - `Ctrl+C` clearing is intentional — it prevents `/feedback-capture` from appending to partially typed input. If the assistant is actively streaming, `Ctrl+C` will interrupt it. This workflow is meant for reviewing **completed** answers.
 - The extension requires pi's interactive mode (TUI). It does not work in print mode (`-p`).
+- Inside Rex (the `REX_BLOCK` variable is set) this extension registers nothing; [rex-feedback](../rex-feedback/) owns the `/feedback-*` names there. Pi gives a duplicated command name to neither owner, so the pair must never activate together. Outside a tmux session it also stays inactive (`TMUX` is no longer required — that change lets tmux-feedback own the names on any non-Rex host, including Emacs `M-x term`).
 
 ## License
 

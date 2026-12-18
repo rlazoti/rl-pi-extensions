@@ -1,27 +1,29 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  buildFeedbackMessage,
+  cloneNotes,
+  formatNoteOption,
+  MAX_NOTE_QUOTE_SNIPPET_CHARS,
+  MAX_QUOTE_TITLE_CHARS,
+  normalizeQuote,
+  noteActionTitle,
+  notesMatch,
+  reconstructFeedbackState,
+  singleLineSnippet,
+  truncate,
+  type FeedbackNote,
+  type FeedbackState,
+} from "../feedback-core.js";
 
-const CUSTOM_TYPE = "tmux-feedback";
+export const CUSTOM_TYPE = "tmux-feedback";
 const STATUS_KEY = "tmux-feedback";
-const MAX_QUOTE_TITLE_CHARS = 72;
-const MAX_NOTE_FEEDBACK_SNIPPET_CHARS = 40;
-const MAX_NOTE_QUOTE_SNIPPET_CHARS = 48;
+const TMUX_SOURCE_LABEL = "tmux scrollback";
+const TMUX_APP_LABEL = "Tmux";
 const EDIT_FEEDBACK_ACTION = "Edit feedback";
 const REMOVE_NOTE_ACTION = "Remove note";
 const BACK_ACTION = "Back";
 const TMUX_CAPTURE_COMMAND = "/feedback-capture";
 const TMUX_FEEDBACK_BINDING = `send-keys -X copy-selection-and-cancel; send-keys C-c; send-keys -l ${TMUX_CAPTURE_COMMAND}; send-keys Enter`;
-
-export interface FeedbackNote {
-  id: number;
-  quote: string;
-  feedback: string;
-  createdAt: string;
-}
-
-interface FeedbackState {
-  notes: FeedbackNote[];
-  nextId: number;
-}
 
 interface FeedbackSnapshot extends FeedbackState {
   action: "snapshot";
@@ -29,122 +31,25 @@ interface FeedbackSnapshot extends FeedbackState {
 
 type NotifyType = "info" | "warning" | "error";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+/**
+ * Host guard for the /feedback-* command names. Pi suffices every occurrence of
+ * a duplicated command name (`feedback-send:1`, `feedback-send:2`) and the bare
+ * name reaches nobody — measured in 1.10.0, `dist/core/extensions/runner.js`
+ * `resolveRegisteredCommands`. So exactly one of tmux-feedback / rex-feedback
+ * may register them. Inside Rex (a live `REX_BLOCK` in the environment) that
+ * one is `rex-feedback`: mouse capture under Rex belongs to the Rex component
+ * even in a nested tmux, and without this guard tmux-feedback sat visibly
+ * broken under Rex, where tmux never runs (see rex-feedback/README.md).
+ */
+export function shouldActivateTmuxFeedback(env: Record<string, string | undefined>): boolean {
+  return !env.REX_BLOCK;
 }
 
-function isFeedbackNote(value: unknown): value is FeedbackNote {
-  return (
-    isRecord(value) &&
-    typeof value.id === "number" &&
-    Number.isInteger(value.id) &&
-    value.id > 0 &&
-    typeof value.quote === "string" &&
-    typeof value.feedback === "string" &&
-    typeof value.createdAt === "string"
-  );
-}
+let envSource: () => Record<string, string | undefined> = () => process.env;
 
-function cloneNotes(notes: readonly FeedbackNote[]): FeedbackNote[] {
-  return notes.map((note) => ({ ...note }));
-}
-
-function normalizeSnapshot(data: unknown): FeedbackState | undefined {
-  if (!isRecord(data) || data.action !== "snapshot" || !Array.isArray(data.notes)) return undefined;
-
-  const notes: FeedbackNote[] = [];
-  const seenIds = new Set<number>();
-
-  for (const value of data.notes) {
-    if (!isFeedbackNote(value) || seenIds.has(value.id)) continue;
-    seenIds.add(value.id);
-    notes.push({ ...value });
-  }
-
-  const highestId = notes.reduce((max, note) => Math.max(max, note.id), 0);
-  const requestedNextId =
-    typeof data.nextId === "number" && Number.isInteger(data.nextId) && data.nextId > 0 ? data.nextId : 1;
-
-  return {
-    notes,
-    nextId: Math.max(requestedNextId, highestId + 1),
-  };
-}
-
-export function reconstructFeedbackState(branch: readonly unknown[]): FeedbackState {
-  let state: FeedbackState = { notes: [], nextId: 1 };
-
-  for (const entry of branch) {
-    if (!isRecord(entry) || entry.type !== "custom" || entry.customType !== CUSTOM_TYPE) continue;
-    const snapshot = normalizeSnapshot(entry.data);
-    if (snapshot) state = snapshot;
-  }
-
-  return state;
-}
-
-function normalizeQuote(text: string): string {
-  return text.replace(/\r\n?/g, "\n").trim();
-}
-
-function singleLineSnippet(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
-}
-
-function truncate(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, Math.max(0, maxChars - 1))}…`;
-}
-
-function quoteBlock(text: string): string {
-  return text
-    .split("\n")
-    .map((line) => `> ${line}`)
-    .join("\n");
-}
-
-export function buildFeedbackMessage(notes: readonly FeedbackNote[]): string {
-  const noteLabel = notes.length === 1 ? "note" : "notes";
-  const lines: string[] = [
-    `I captured inline feedback from tmux scrollback (${notes.length} ${noteLabel}). Please address this feedback before continuing.`,
-    "",
-  ];
-
-  notes.forEach((note, index) => {
-    lines.push(`Feedback ${index + 1} (note #${note.id}):`);
-    lines.push("");
-    lines.push("Quoted selection:");
-    lines.push(quoteBlock(note.quote));
-    lines.push("");
-    lines.push("Feedback:");
-    lines.push(note.feedback.trim());
-    lines.push("");
-  });
-
-  return lines.join("\n").trimEnd();
-}
-
-function normalizeEditableFeedback(text: string): string {
-  return text.replace(/\r\n?/g, "\n").trim();
-}
-
-function notesMatch(left: FeedbackNote, right: FeedbackNote): boolean {
-  return (
-    left.id === right.id &&
-    left.quote === right.quote &&
-    left.feedback === right.feedback &&
-    left.createdAt === right.createdAt
-  );
-}
-
-function formatNoteOption(note: FeedbackNote): string {
-  const feedback = truncate(singleLineSnippet(note.feedback), MAX_NOTE_FEEDBACK_SNIPPET_CHARS);
-  const quote = truncate(singleLineSnippet(note.quote), MAX_NOTE_QUOTE_SNIPPET_CHARS);
-  return `#${note.id} · ${feedback} — “${quote}”`;
-}
-
-function noteActionTitle(note: FeedbackNote): string {
-  return `Tmux feedback #${note.id}: ${truncate(singleLineSnippet(note.quote), MAX_QUOTE_TITLE_CHARS)}`;
+/** Null-gated seam: tests decide the host; see AGENTS.md "No ESM module mocking". */
+export function setEnvForTesting(source: (() => Record<string, string | undefined>) | null): void {
+  envSource = source ?? (() => process.env);
 }
 
 function tmuxBindingCommands(): string[][] {
@@ -192,6 +97,8 @@ function notify(ctx: ExtensionContext, message: string, type: NotifyType = "info
 }
 
 export default function tmuxFeedback(pi: ExtensionAPI) {
+  if (!shouldActivateTmuxFeedback(envSource())) return;
+
   let notes: FeedbackNote[] = [];
   let nextId = 1;
 
@@ -201,7 +108,7 @@ export default function tmuxFeedback(pi: ExtensionAPI) {
   };
 
   const reconstructState = (ctx: ExtensionContext) => {
-    const state = reconstructFeedbackState(ctx.sessionManager.getBranch());
+    const state = reconstructFeedbackState(ctx.sessionManager.getBranch(), CUSTOM_TYPE);
     notes = cloneNotes(state.notes);
     nextId = state.nextId;
     updateStatus(ctx);
@@ -278,7 +185,7 @@ export default function tmuxFeedback(pi: ExtensionAPI) {
     }
 
     const queuedNotes = cloneNotes(notes);
-    const message = buildFeedbackMessage(queuedNotes);
+    const message = buildFeedbackMessage(queuedNotes, TMUX_SOURCE_LABEL);
     const busy = !ctx.isIdle();
 
     try {
@@ -339,7 +246,7 @@ export default function tmuxFeedback(pi: ExtensionAPI) {
           break;
         }
 
-        const action = await ctx.ui.select(noteActionTitle(currentNote), [
+        const action = await ctx.ui.select(noteActionTitle(TMUX_APP_LABEL, currentNote), [
           EDIT_FEEDBACK_ACTION,
           REMOVE_NOTE_ACTION,
           BACK_ACTION,
@@ -357,12 +264,12 @@ export default function tmuxFeedback(pi: ExtensionAPI) {
             break;
           }
 
-          const normalizedFeedback = normalizeEditableFeedback(editedFeedback);
+          const normalizedFeedback = normalizeQuote(editedFeedback);
           if (!normalizedFeedback) {
             notify(ctx, "Feedback edit cancelled", "info");
             break;
           }
-          if (normalizedFeedback === normalizeEditableFeedback(original.feedback)) break;
+          if (normalizedFeedback === normalizeQuote(original.feedback)) break;
 
           const noteIndex = notes.findIndex(
             (note) => note.id === original.id && notesMatch(note, original),

@@ -10,7 +10,9 @@ import { getAvailableExtensions, getMonorepoRoot, setExtensionsDirForTesting } f
 // Status-line pins assert against the live catalog size, not a literal count:
 // what these tests pin is the counting *behavior* (a truncated list announces
 // what it hid), which must survive adding a component to the repo.
-const CATALOG_COUNT = getAvailableExtensions(getMonorepoRoot()).length;
+const CATALOG = getAvailableExtensions(getMonorepoRoot());
+const CATALOG_COUNT = CATALOG.length;
+const CATALOG_NAMES = CATALOG.map((ext) => ext.name);
 
 // Behavioral harness: a real ExtensionPicker rendered against a fake TUI/theme/
 // keybindings and a temp extensions dir. The source-string tests in this file
@@ -79,9 +81,9 @@ function searchLine(rows: string[]): string | undefined {
 }
 
 function listRows(rows: string[]): string[] {
-	return rows.filter((row) =>
-		/tmux-feedback|session-banner|session-attention|snippets|emacs-feedback/.test(row),
-	);
+	// Names come from the catalog, so adding an extension cannot hide its rows
+	// from these assertions the way a fixed five-name regex did.
+	return rows.filter((row) => CATALOG_NAMES.some((name) => row.includes(name)));
 }
 
 // Test that the picker module exists and exports the expected symbols
@@ -610,6 +612,8 @@ test("picker: a matching search narrows the list to just the matches", () => {
 
 test("picker: keeps the selected row on screen when the list is taller than the panel", () => {
 	const harness = createPickerHarness(18, 80);
+	// The fifth catalog row, whatever it is named today.
+	const fifthName = CATALOG[4]!.name;
 	try {
 		for (let step = 0; step < 4; step++) harness.picker.handleInput("down");
 
@@ -621,13 +625,13 @@ test("picker: keeps the selected row on screen when the list is taller than the 
 			`exactly one row must carry the selection marker, got: ${JSON.stringify(marked)}`,
 		);
 		assert.ok(
-			marked[0]?.includes("emacs-feedback"),
+			marked[0]?.includes(fifthName),
 			`the fifth row must be scrolled into view instead of leaving the panel, got: ${JSON.stringify(marked[0])}`,
 		);
 
 		harness.picker.handleInput(" ");
 		assert.ok(
-			harness.rows.some((row) => row.includes("emacs-feedback") && row.includes("●")),
+			harness.rows.some((row) => row.includes(fifthName) && row.includes("●")),
 			"Space must toggle the row the marker is on, not an off-screen one",
 		);
 	} finally {
@@ -636,7 +640,7 @@ test("picker: keeps the selected row on screen when the list is taller than the 
 });
 
 test("picker: short terminals keep list rows and the footer they can afford", () => {
-	for (const terminalRows of [10, 12, 14, 16, 18, 20, 22, 24, 26, 30, 40]) {
+	for (const terminalRows of [10, 12, 14, 16, 18, 20, 22, 24, 26, 30, 40, 50]) {
 		const harness = createPickerHarness(terminalRows, 80);
 		try {
 			const rendered = harness.rows;
@@ -648,7 +652,13 @@ test("picker: short terminals keep list rows and the footer they can afford", ()
 				assert.ok(footer, `terminal height ${terminalRows} must keep the key-hint footer`);
 			}
 			if (terminalRows >= 22) {
-				assert.equal(drawn, 5, `terminal height ${terminalRows} must draw every extension`);
+				assert.ok(
+					drawn >= Math.min(5, CATALOG_COUNT),
+					`terminal height ${terminalRows} must keep at least five list rows, got ${drawn}`,
+				);
+			}
+			if (terminalRows >= 50) {
+				assert.equal(drawn, CATALOG_COUNT, `terminal height ${terminalRows} must draw every extension`);
 			}
 		} finally {
 			harness.close();

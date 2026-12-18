@@ -8,6 +8,7 @@ Personal Pi coding agent extensions, managed as a single package with a TUI for 
 |-----------|-------------|
 | **ask** | Ask structured single- or multi-select questions, with custom answers and notes |
 | **tmux-feedback** | Inline feedback for tmux scrollback selection |
+| **rex-feedback** | The same `/feedback-*` workflow inside Rex: quotes the latest selection through the `rex events` stream or, since Rex 1.0.1 never sends the selection event (measured), the clipboard that every Rex copy gesture writes. `Alt+F` captures, `/feedback-send` bundles. Outside Rex it registers nothing and tmux-feedback owns the names |
 | **session-banner** | Colored banner + auto-naming for Pi sessions |
 | **session-attention** | Desktop notifications when Pi needs your attention |
 | **snippets** | Insert predefined text snippets into the prompt |
@@ -102,9 +103,14 @@ rl-pi-extensions/
 ├── extensions/
 │   ├── symlink-manager.ts          # Symlink management logic
 │   ├── panel.ts                    # Shared picker panel layout
+│   ├── feedback-core.ts            # Shared /feedback-* queue (tmux-feedback, rex-feedback)
 │   ├── tmux-feedback/
 │   │   ├── index.ts                # Extension entry point
 │   │   └── implementation.ts       # Real extension code
+│   ├── rex-feedback/
+│   │   ├── index.ts                # Extension entry point
+│   │   ├── implementation.ts       # Rex capture (events + clipboard), listener watchdog
+│   │   └── events.ts               # `rex events --json` line parser (pure)
 │   ├── session-banner/
 │   │   ├── index.ts                # Extension entry point
 │   │   ├── implementation.ts       # Real extension code

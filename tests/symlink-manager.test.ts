@@ -115,42 +115,45 @@ function makeExt(srcDir: string, name: string): string {
 
 // --- Registry & path derivation ---
 
-test("getAvailableExtensions returns the 16 managed extensions under the given root", () => {
+test("getAvailableExtensions returns the 17 managed extensions under the given root", () => {
 	const exts = getAvailableExtensions("/fake/path");
-	assert.equal(exts.length, 16);
+	assert.equal(exts.length, 17);
 	assert.deepEqual(
 		exts.map((e) => e.name),
-		["tmux-feedback", "session-banner", "session-attention", "snippets", "emacs-feedback", "memory", "co-authored-by-ai", "scan-guard", "settle-guard", "context-viewer", "todos", "ask", "command-watchdog", "catchup", "open-worktree", "powerline-footer"],
+		["tmux-feedback", "rex-feedback", "session-banner", "session-attention", "snippets", "emacs-feedback", "memory", "co-authored-by-ai", "scan-guard", "settle-guard", "context-viewer", "todos", "ask", "command-watchdog", "catchup", "open-worktree", "powerline-footer"],
 	);
 	assert.equal(exts[0].description, "Inline feedback for tmux scrollback selection");
-	assert.equal(exts[1].description, "Colored banner + auto-naming for Pi sessions");
-	assert.equal(exts[2].description, "Desktop notifications when Pi needs your attention");
-	assert.equal(exts[3].description, "Insert predefined text snippets into the prompt");
-	assert.equal(exts[4].description, "Source-region and Magit diff-line feedback from Emacs");
+	// The picker row for the pair must name the host it owns: the two components
+	// share the /feedback-* vocabulary and one host guard decides the owner.
+	assert.match(exts[1].description, /Rex/);
+	assert.equal(exts[2].description, "Colored banner + auto-naming for Pi sessions");
+	assert.equal(exts[3].description, "Desktop notifications when Pi needs your attention");
+	assert.equal(exts[4].description, "Insert predefined text snippets into the prompt");
+	assert.equal(exts[5].description, "Source-region and Magit diff-line feedback from Emacs");
 	// The description is what the picker shows before someone enables a live
 	// component: it says what the thing does, not where its migration is up to.
-	assert.match(exts[5].description, /Markdown memory bank/);
+	assert.match(exts[6].description, /Markdown memory bank/);
 	// Says what the patch does to the command, because that is the part a reader
 	// has to trust before enabling something that rewrites their git invocations.
-	assert.match(exts[6].description, /Co-authored-by: AI/);
+	assert.match(exts[7].description, /Co-authored-by: AI/);
 	// Says what gets refused *and* what comes back instead: a guard whose picker
 	// line only promises refusal reads like a thing that will get in the way.
-	assert.match(exts[7].description, /Refuse/);
-	assert.match(exts[7].description, /scoped/);
+	assert.match(exts[8].description, /Refuse/);
+	assert.match(exts[8].description, /scoped/);
 	// Names the symptom, not the mechanism: someone deciding whether to enable this
 	// is looking at a session that stopped, not at a reasoning parser.
-	assert.match(exts[8].description, /no answer and no tool call/);
+	assert.match(exts[9].description, /no answer and no tool call/);
 	for (const ext of exts) {
 		assert.equal(resolve(ext.path), resolve("/fake/path", "extensions", ext.name));
 	}
 	// Names what the panel is made of, so it is obvious this is not the status bar
 	// again: the categories are the promise.
-	assert.match(exts[9].description, /token cost per category/);
+	assert.match(exts[10].description, /token cost per category/);
 	// Names both halves a reader would look for: the list is the agent's to keep, and
 	// it is visible above the editor without having to ask for it.
-	assert.match(exts[10].description, /task list/i);
-	assert.match(exts[10].description, /above the editor/);
-	assert.match(exts[12].description, /timeout when omitted/);
+	assert.match(exts[11].description, /task list/i);
+	assert.match(exts[11].description, /above the editor/);
+	assert.match(exts[13].description, /timeout when omitted/);
 });
 
 test("getMonorepoRoot resolves to the directory containing extensions/symlink-manager.ts", () => {

@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import tmuxFeedback, {
-	buildFeedbackMessage,
-	reconstructFeedbackState,
-	type FeedbackNote,
+	CUSTOM_TYPE,
+	shouldActivateTmuxFeedback,
+	setEnvForTesting,
 } from "./implementation.ts";
+import { buildFeedbackMessage, reconstructFeedbackState, type FeedbackNote } from "../feedback-core.ts";
+
+// The factory consults the environment for its host guard. These tests are the
+// tmux host unless a test says otherwise; see the guard tests at the end.
+setEnvForTesting(() => ({}));
+test.after(() => setEnvForTesting(null));
 
 // --- helpers ---
 
@@ -113,7 +119,7 @@ function makeFakeCtx({ hasUI = true, idle = true, branch = [] }: { hasUI?: boole
 // --- reconstructFeedbackState ---
 
 test("reconstructFeedbackState: empty branch gives empty state", () => {
-	assert.deepEqual(reconstructFeedbackState([]), { notes: [], nextId: 1 });
+	assert.deepEqual(reconstructFeedbackState([], CUSTOM_TYPE), { notes: [], nextId: 1 });
 });
 
 test("reconstructFeedbackState: ignores non-custom and foreign custom entries", () => {
@@ -123,7 +129,7 @@ test("reconstructFeedbackState: ignores non-custom and foreign custom entries", 
 		"garbage",
 		null,
 	];
-	assert.deepEqual(reconstructFeedbackState(branch), { notes: [], nextId: 1 });
+	assert.deepEqual(reconstructFeedbackState(branch, CUSTOM_TYPE), { notes: [], nextId: 1 });
 });
 
 test("reconstructFeedbackState: uses the last valid snapshot in the branch", () => {
@@ -134,7 +140,7 @@ test("reconstructFeedbackState: uses the last valid snapshot in the branch", () 
 		{ type: "custom", customType: "tmux-feedback", data: { action: "wrong" } },
 		snapshotEntry(second, 3),
 	];
-	const state = reconstructFeedbackState(branch);
+	const state = reconstructFeedbackState(branch, CUSTOM_TYPE);
 	assert.equal(state.notes.length, 2);
 	assert.equal(state.notes[1].feedback, "new");
 	assert.equal(state.nextId, 3);
@@ -156,23 +162,23 @@ test("reconstructFeedbackState: filters invalid note entries and duplicate ids",
 			5,
 		),
 	];
-	const state = reconstructFeedbackState(branch);
+	const state = reconstructFeedbackState(branch, CUSTOM_TYPE);
 	assert.deepEqual(state.notes.map((note) => note.id), [1, 2]);
 	assert.equal(state.nextId, 5);
 });
 
 test("reconstructFeedbackState: nextId is at least highest note id plus one", () => {
 	const branch = [snapshotEntry([makeNote({ id: 1 }), makeNote({ id: 2 })], 1)];
-	assert.equal(reconstructFeedbackState(branch).nextId, 3);
+	assert.equal(reconstructFeedbackState(branch, CUSTOM_TYPE).nextId, 3);
 
 	const branchInvalidNext = [snapshotEntry([makeNote({ id: 2 })], 0)];
-	assert.equal(reconstructFeedbackState(branchInvalidNext).nextId, 3);
+	assert.equal(reconstructFeedbackState(branchInvalidNext, CUSTOM_TYPE).nextId, 3);
 });
 
 test("reconstructFeedbackState: returned notes are clones of the branch data", () => {
 	const note = makeNote();
 	const branch = [snapshotEntry([note], 2)];
-	const state = reconstructFeedbackState(branch);
+	const state = reconstructFeedbackState(branch, CUSTOM_TYPE);
 	state.notes[0].feedback = "mutated";
 	assert.equal(note.feedback, "please fix this");
 });
@@ -180,7 +186,7 @@ test("reconstructFeedbackState: returned notes are clones of the branch data", (
 // --- buildFeedbackMessage ---
 
 test("buildFeedbackMessage: formats a single note with singular label", () => {
-	const message = buildFeedbackMessage([makeNote()]);
+	const message = buildFeedbackMessage([makeNote()], "tmux scrollback");
 	assert.ok(message.startsWith("I captured inline feedback from tmux scrollback (1 note)."));
 	assert.ok(message.includes("Feedback 1 (note #1):"));
 	assert.ok(message.includes("> the selected line"));
@@ -188,7 +194,7 @@ test("buildFeedbackMessage: formats a single note with singular label", () => {
 });
 
 test("buildFeedbackMessage: uses plural label for multiple notes and indexes them", () => {
-	const message = buildFeedbackMessage([makeNote({ id: 1 }), makeNote({ id: 2, feedback: "second" })]);
+	const message = buildFeedbackMessage([makeNote({ id: 1 }), makeNote({ id: 2, feedback: "second" })], "tmux scrollback");
 	assert.ok(message.includes("(2 notes)"));
 	assert.ok(message.includes("Feedback 1 (note #1):"));
 	assert.ok(message.includes("Feedback 2 (note #2):"));
@@ -196,12 +202,12 @@ test("buildFeedbackMessage: uses plural label for multiple notes and indexes the
 });
 
 test("buildFeedbackMessage: quotes every line of a multi-line selection", () => {
-	const message = buildFeedbackMessage([makeNote({ quote: "line one\nline two" })]);
+	const message = buildFeedbackMessage([makeNote({ quote: "line one\nline two" })], "tmux scrollback");
 	assert.ok(message.includes("> line one\n> line two"));
 });
 
 test("buildFeedbackMessage: trims surrounding whitespace from feedback", () => {
-	const message = buildFeedbackMessage([makeNote({ feedback: "  padded \n" })]);
+	const message = buildFeedbackMessage([makeNote({ feedback: "  padded \n" })], "tmux scrollback");
 	assert.ok(message.endsWith("Feedback:\npadded"));
 });
 
@@ -384,4 +390,27 @@ test("feedback-install-tmux-binding: installs both copy-mode tables and reports 
 	const failed = ctx.notifications.at(-1);
 	assert.equal(failed?.type, "error");
 	assert.ok(failed?.message.includes("bad table"));
+});
+
+// --- host guard: the /feedback-* names have exactly one owner ---
+
+test("shouldActivateTmuxFeedback: registers on a plain host and under tmux, yields to Rex", () => {
+	assert.equal(shouldActivateTmuxFeedback({}), true);
+	assert.equal(shouldActivateTmuxFeedback({ TMUX: "/tmp/tmux-501/default,1,0" }), true);
+	// Under Rex — even a nested tmux — rex-feedback owns the names, because
+	// Pi's bare command name reaches nobody when two extensions share it.
+	assert.equal(shouldActivateTmuxFeedback({ REX_BLOCK: "block:01a28631" }), false);
+	assert.equal(shouldActivateTmuxFeedback({ REX_BLOCK: "block:01a28631", TMUX: "/tmp/t,1,0" }), false);
+});
+
+test("inside Rex the factory registers nothing at all", () => {
+	const pi = makeFakePi();
+	setEnvForTesting(() => ({ REX_BLOCK: "block:01a28631" }));
+	try {
+		tmuxFeedback(pi as never);
+	} finally {
+		setEnvForTesting(() => ({}));
+	}
+	assert.equal(pi.commands.size, 0);
+	assert.equal(pi.events.size, 0);
 });
