@@ -58,7 +58,7 @@ This is why the clipboard is the working path today, and the listener is opportu
 
 ## Limits
 
-- **Alt+F is a client-only binding** in Rex: the terminal must reach `pi`, so the Rex keybinding is yours to add if you want the key to work app-wide (Settings → Keybindings → bind `Alt+F` to send `alt+f`… or just use `/feedback-capture`). Inside pi the shortcut works without configuration.
+- **Alt+F needs one Rex binding on non-US layouts.** The Option Key setting (Settings → Terminal) defaults to *automatic*: Option acts as Alt on US/ABC layouts and **types characters** on others — on the Canadian layout, ⌥F types `ƒ` and no `alt` event ever reaches pi (measured 2026-12-17; `rex send-key alt+f` does produce the `ESC f` that pi matches). Fix per-app: add `rex.bind("alt+f", "pane.send_key", { key = "alt+f" })` to `~/.config/rex/init.lua` and run `rex config reload` (this machine has it since 2026-12-17); or set Option Key to *sends Alt* globally, which also gives up typing accents inside Rex. `/feedback-capture` always works without either.
 - **The clipboard is global.** Anything you copied last — from any app — becomes the quote. The editor title always shows what was captured before you type anything.
 - **`REX_BLOCK` is not the only pane variable**: the listener checks `rex whoami` agrees before spawning; a dead server means clipboard-only capture, reported once at startup.
 - **Blob path is capped** at 16 `blob_read` pages (15 MiB) so a stuck eof cannot loop forever.

@@ -549,6 +549,7 @@ export default function rexFeedback(pi: ExtensionAPI) {
       "2. The macOS clipboard (pbpaste), which mouse copy, copy-mode yank and Cmd+C all write.",
       "",
       "Caveats",
+      "- Alt+F needs the Rex binding rex.bind(\"alt+f\", \"pane.send_key\", { key = \"alt+f\" }) on layouts where Option types characters (Canadian, French…); /feedback-capture works without it.",
       "- The event listener restarts itself: a stale connection or an exited listener is replaced within about two minutes.",
       "- Requires pi's interactive mode (TUI). It does not work in print mode (-p).",
       "- Outside Rex this extension registers nothing; tmux-feedback owns /feedback-* there.",
