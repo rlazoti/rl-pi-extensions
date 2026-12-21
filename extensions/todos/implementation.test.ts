@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 
-import { ENV_VAR, REMINDER_INTERVAL_TURNS } from "./config.ts";
+import { ENV_VAR, projectTodosDir, REMINDER_INTERVAL_TURNS, todoConfigPath } from "./config.ts";
 import { DENSITY_SHORTCUT } from "./render.ts";
 import { PLAN_NUDGE_THRESHOLD } from "./plan-nudge.ts";
 import { PANEL_HEIGHT_PERCENT } from "./viewer.ts";
@@ -75,7 +75,7 @@ interface Options {
 }
 
 function harness(options: Options = {}) {
-	const cwd = options.cwd ?? mkdtempSync(join(tmpdir(), "todos-ext-"));
+	const cwd = options.cwd ?? tempDir();
 	const handlers = new Map<string, Handler>();
 	const tools = new Map<string, FakeTool>();
 	const commands = new Map<string, { description: string; handler(...args: never[]): Promise<unknown> }>();
@@ -143,7 +143,8 @@ function harness(options: Options = {}) {
 		return { text: result.content.map((part) => part.text).join(""), details: result.details };
 	}
 
-	const taskFiles = () => readdirSync(join(cwd, ".pi", "tasks")).filter((name) => name.endsWith(".json"));
+	const taskFiles = () =>
+		readdirSync(projectDir(cwd)).filter((name) => name.endsWith(".json") && name !== "todos-config.json");
 	const warnings = () => notes.filter((note) => note.type === "warning").map((note) => note.message);
 	const registered = () => widgetCalls.filter((call) => call.factory !== undefined);
 	const unregistered = () => widgetCalls.filter((call) => call.factory === undefined);
@@ -191,10 +192,17 @@ function harness(options: Options = {}) {
 }
 
 let dirs: string[] = [];
+let homeDir = "";
 const savedEnv = { ...process.env };
+
+const projectDir = (cwd: string) => projectTodosDir(cwd, homeDir);
+const configPath = (cwd: string) => todoConfigPath(cwd, homeDir);
 
 beforeEach(() => {
 	delete process.env[ENV_VAR];
+	homeDir = mkdtempSync(join(tmpdir(), "todos-home-"));
+	dirs.push(homeDir);
+	process.env.HOME = homeDir;
 });
 
 afterEach(async () => {
@@ -209,6 +217,11 @@ function tempDir(): string {
 	const dir = mkdtempSync(join(tmpdir(), "todos-ext-"));
 	dirs.push(dir);
 	return dir;
+}
+
+function writeConfig(cwd: string, value: unknown): void {
+	mkdirSync(projectDir(cwd), { recursive: true });
+	writeFileSync(configPath(cwd), JSON.stringify(value), "utf-8");
 }
 
 describe("opt-in continuation confirmation", () => {
@@ -268,19 +281,19 @@ describe("opt-in continuation confirmation", () => {
 // ── where the list lives ─────────────────────────────────────────────────────
 
 describe("the file a session opens", () => {
-	it("is one per session, under the project", async () => {
+	it("is one per session, under the global project namespace", async () => {
 		const h = harness({ cwd: tempDir(), sessionId: "abc" });
 		await h.fire("session_start", { reason: "new" });
 		await h.runTool("TodoCreate", { content: "Write the test" });
 
-		assert.deepEqual(h.taskFiles(), ["tasks-abc.json"]);
-		assert.ok(readFileSync(join(h.cwd, ".pi", "tasks", "tasks-abc.json"), "utf-8").includes("Write the test"));
+		assert.deepEqual(h.taskFiles(), ["todos-abc.json"]);
+		assert.ok(readFileSync(join(projectDir(h.cwd), "todos-abc.json"), "utf-8").includes("Write the test"));
+		assert.equal(existsSync(join(h.cwd, ".pi", "tasks")), false, "the project must not receive a task directory");
 	});
 
 	it("survives a new session in project scope, which is the point of project scope", async () => {
 		const cwd = tempDir();
-		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "tasks-config.json"), JSON.stringify({ taskScope: "project" }), "utf-8");
+		writeConfig(cwd, { taskScope: "project" });
 
 		const first = harness({ cwd, sessionId: "one" });
 		await first.fire("session_start", { reason: "new" });
@@ -290,8 +303,23 @@ describe("the file a session opens", () => {
 		await second.fire("session_start", { reason: "new" });
 		const listed = await second.runTool("TodoList");
 
-		assert.deepEqual(first.taskFiles(), ["tasks.json"], "shared, so one file");
+		assert.deepEqual(first.taskFiles(), ["todos.json"], "shared, so one file");
 		assert.ok(listed.text.includes("Carry this over"), "a new session inherits the open work");
+	});
+
+	it("keeps different projects in separate global namespaces", async () => {
+		const first = harness({ cwd: tempDir(), sessionId: "same" });
+		await first.fire("session_start", { reason: "new" });
+		await first.runTool("TodoCreate", { content: "First project only" });
+
+		const second = harness({ cwd: tempDir(), sessionId: "same" });
+		await second.fire("session_start", { reason: "new" });
+		const listed = await second.runTool("TodoList");
+
+		assert.notEqual(projectDir(first.cwd), projectDir(second.cwd));
+		assert.equal(listed.details.tasks.length, 0);
+		assert.deepEqual(first.taskFiles(), ["todos-same.json"]);
+		assert.deepEqual(second.taskFiles(), [], "the second project has not created a task yet");
 	});
 
 	it("keeps nothing on disk when the user asked for memory, or for none", async () => {
@@ -300,14 +328,15 @@ describe("the file a session opens", () => {
 		await h.fire("session_start", { reason: "new" });
 		await h.runTool("TodoCreate", { content: "Ephemeral" });
 
-		assert.equal(existsSync(join(h.cwd, ".pi", "tasks")), false, "PI_TODOS=off means no file, ever");
+		assert.equal(existsSync(join(h.cwd, ".pi")), false, "PI_TODOS=off means no project file, ever");
+		assert.equal(existsSync(projectDir(h.cwd)), false, "PI_TODOS=off means no global file, ever");
 		assert.ok((await h.runTool("TodoList")).text.includes("Ephemeral"), "the list still works in memory");
 	});
 
 	it("reports a corrupt file once and keeps the session working in memory", async () => {
 		const cwd = tempDir();
-		mkdirSync(join(cwd, ".pi", "tasks"), { recursive: true });
-		const path = join(cwd, ".pi", "tasks", "tasks-abc.json");
+		mkdirSync(projectDir(cwd), { recursive: true });
+		const path = join(projectDir(cwd), "todos-abc.json");
 		writeFileSync(path, "{ not json", "utf-8");
 
 		const h = harness({ cwd, sessionId: "abc" });
@@ -318,7 +347,7 @@ describe("the file a session opens", () => {
 		assert.match(h.warnings()[0]!, /in memory/);
 		assert.ok((await h.runTool("TodoList")).text.includes("Still working"));
 		assert.ok(
-			readdirSync(join(cwd, ".pi", "tasks")).some((name) => name.includes("corrupt")),
+			readdirSync(projectDir(cwd)).some((name) => name.includes("corrupt")),
 			"the bytes are kept, not overwritten",
 		);
 	});
@@ -335,8 +364,7 @@ describe("the file a session opens", () => {
 
 	it("keeps the list when the session was resumed", async () => {
 		const cwd = tempDir();
-		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "tasks-config.json"), JSON.stringify({ taskScope: "project" }), "utf-8");
+		writeConfig(cwd, { taskScope: "project" });
 
 		const h = harness({ cwd, sessionId: "abc" });
 		await h.fire("session_start", { reason: "new" });
@@ -344,6 +372,37 @@ describe("the file a session opens", () => {
 
 		await h.fire("session_start", { reason: "resume" });
 		assert.ok((await h.runTool("TodoList")).text.includes("Half done"));
+	});
+
+	it("does not read or migrate legacy project files", async () => {
+		const cwd = tempDir();
+		const legacyDir = join(cwd, ".pi", "tasks");
+		mkdirSync(legacyDir, { recursive: true });
+		const legacyConfig = join(cwd, ".pi", "tasks-config.json");
+		const legacyStore = join(legacyDir, "tasks-abc.json");
+		writeFileSync(legacyConfig, JSON.stringify({ taskScope: "memory" }), "utf-8");
+		writeFileSync(legacyStore, "{ legacy", "utf-8");
+
+		const h = harness({ cwd, sessionId: "abc" });
+		await h.fire("session_start", { reason: "new" });
+		await h.runTool("TodoCreate", { content: "New global work" });
+
+		assert.ok(existsSync(join(projectDir(cwd), "todos-abc.json")));
+		assert.equal(readFileSync(legacyStore, "utf-8"), "{ legacy");
+		assert.equal(readFileSync(legacyConfig, "utf-8"), JSON.stringify({ taskScope: "memory" }));
+		assert.equal(h.warnings().length, 0, "legacy bytes are not opened or reported");
+	});
+
+	it("does not let a session named config overwrite settings", async () => {
+		const cwd = tempDir();
+		writeConfig(cwd, { taskScope: "session", planNudge: false });
+		const h = harness({ cwd, sessionId: "config" });
+		await h.fire("session_start", { reason: "new" });
+		await h.runTool("TodoCreate", { content: "Config session work" });
+
+		assert.ok(existsSync(join(projectDir(cwd), "sessions", "todos-config.json")));
+		assert.deepEqual(JSON.parse(readFileSync(configPath(cwd), "utf-8")), { taskScope: "session", planNudge: false });
+		assert.ok((await h.runTool("TodoList")).text.includes("Config session work"));
 	});
 });
 
@@ -652,8 +711,7 @@ describe("the plan nudge", () => {
 
 	it("is inert when the config says planNudge: false", async () => {
 		const cwd = tempDir();
-		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "tasks-config.json"), JSON.stringify({ planNudge: false }), "utf-8");
+		writeConfig(cwd, { planNudge: false });
 		const h = harness({ cwd });
 		await h.fire("session_start", { reason: "new" });
 
@@ -743,8 +801,7 @@ describe("the density shortcut", () => {
 
 	it("starts a session at the configured density", async () => {
 		const cwd = tempDir();
-		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "tasks-config.json"), JSON.stringify({ widgetDensity: "attention" }), "utf-8");
+		writeConfig(cwd, { widgetDensity: "attention" });
 		const h = harness({ cwd });
 		await h.fire("session_start", { reason: "new" });
 		await h.runTool("TodoCreate", { tasks: [{ content: "One" }, { content: "Two" }] });
@@ -767,7 +824,7 @@ describe("the density shortcut", () => {
 			"the menu is where a setting is findable",
 		);
 		assert.match(h.selectCalls[1]!.title, new RegExp(DENSITY_SHORTCUT.replace("+", "\\+")), "and it names the key");
-		assert.equal(JSON.parse(readFileSync(join(cwd, ".pi", "tasks-config.json"), "utf-8")).widgetDensity, "minimal");
+		assert.equal(JSON.parse(readFileSync(configPath(cwd), "utf-8")).widgetDensity, "minimal");
 		assert.equal(h.widgetRows().length, 1, "chosen in this session, so it takes effect in this session");
 		assert.ok(h.notes.some((note) => note.message.includes('Widget rows are now "minimal"')));
 	});
@@ -791,8 +848,7 @@ describe("the density shortcut", () => {
 		// `dispose` puts the widget back to full, so a session after a shutdown would
 		// otherwise inherit neither the keypress nor the file — the worst of both.
 		const cwd = tempDir();
-		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "tasks-config.json"), JSON.stringify({ widgetDensity: "minimal" }), "utf-8");
+		writeConfig(cwd, { widgetDensity: "minimal" });
 		const h = harness({ cwd });
 		await h.fire("session_start", { reason: "new" });
 		await h.runTool("TodoCreate", { tasks: [{ content: "One" }, { content: "Two" }] });
@@ -806,11 +862,10 @@ describe("the density shortcut", () => {
 	});
 
 	it("keeps the session's own cycle when the config is read again", async () => {
-		// Every turn re-reads `.pi/tasks-config.json`. If that read also re-applied the
-		// density, a contraction would silently undo itself at the next prompt.
+		// Every turn re-reads the global `todos-config.json`. If that read also
+		// re-applied the density, a contraction would silently undo itself.
 		const cwd = tempDir();
-		mkdirSync(join(cwd, ".pi"), { recursive: true });
-		writeFileSync(join(cwd, ".pi", "tasks-config.json"), JSON.stringify({ widgetDensity: "attention" }), "utf-8");
+		writeConfig(cwd, { widgetDensity: "attention" });
 		const h = harness({ cwd });
 		await h.fire("session_start", { reason: "new" });
 		await h.runTool("TodoCreate", { tasks: [{ content: "One" }, { content: "Two" }] });
@@ -905,7 +960,10 @@ describe("/todos", () => {
 		const h = harness({ cwd: tempDir(), mode: "print", hasUI: false });
 		await h.fire("session_start", { reason: "new" });
 		await h.commands.get("todos")!.handler("settings" as never, h.ctx as never);
-		assert.match(h.warnings().at(-1)!, /interactive session/);
+		const warning = h.warnings().at(-1)!;
+		assert.match(warning, /interactive session/);
+		assert.match(warning, /todos-config\.json/);
+		assert.doesNotMatch(warning, /\.pi\/tasks-config\.json/);
 	});
 
 	it("writes the settings the user picks, and nothing when they back out", async () => {
@@ -914,14 +972,14 @@ describe("/todos", () => {
 		await picked.fire("session_start", { reason: "new" });
 		await picked.commands.get("todos")!.handler("settings" as never, picked.ctx as never);
 
-		const saved = JSON.parse(readFileSync(join(cwd, ".pi", "tasks-config.json"), "utf-8"));
+		const saved = JSON.parse(readFileSync(configPath(cwd), "utf-8"));
 		assert.equal(saved.taskScope, "memory");
 		assert.ok(picked.notes.some((note) => note.message.includes('Task storage is now "memory"')));
 
 		const backed = harness({ cwd, answers: [undefined] });
 		await backed.fire("session_start", { reason: "new" });
 		await backed.commands.get("todos")!.handler("settings" as never, backed.ctx as never);
-		assert.equal(JSON.parse(readFileSync(join(cwd, ".pi", "tasks-config.json"), "utf-8")).taskScope, "memory");
+		assert.equal(JSON.parse(readFileSync(configPath(cwd), "utf-8")).taskScope, "memory");
 	});
 
 	it("offers the plan nudge and switches it off for this session too", async () => {
@@ -937,7 +995,7 @@ describe("/todos", () => {
 			h.selectCalls[0]!.options.some((option) => option === "Plan nudge: on"),
 			"the menu is where a flag is findable",
 		);
-		assert.equal(JSON.parse(readFileSync(join(cwd, ".pi", "tasks-config.json"), "utf-8")).planNudge, false);
+		assert.equal(JSON.parse(readFileSync(configPath(cwd), "utf-8")).planNudge, false);
 		assert.ok(h.notes.some((note) => note.message === 'Plan nudge is now "off".'));
 
 		for (const _ of Array.from({ length: PLAN_NUDGE_THRESHOLD * 2 })) {

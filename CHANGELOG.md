@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **todos:** Default task data and settings now live under `~/.pi/todos/rl-pi`, namespaced by project, with `todos` filenames. New sessions no longer write `.pi/tasks` state into project repositories; old project-local files are not migrated or read.
+
 ## [1.16.0] - 2026-12-20
 
 ### Added

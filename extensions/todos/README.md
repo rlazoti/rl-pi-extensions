@@ -104,16 +104,21 @@ bypass either.
 
 ## Where the list lives
 
-Default: `<cwd>/.pi/tasks/tasks-<sessionId>.json`. It survives `/resume`, and shares
+Default: `~/.pi/todos/rl-pi/<project>/todos-<sessionId>.json`. It survives `/resume`, and shares
 nothing with another session — the failure mode of a shared default task file is one
 session quietly finishing another session's plan.
 
-`/todos settings` writes `<cwd>/.pi/tasks-config.json`:
+`<project>` is a readable basename plus a hash of the absolute project path. Same-named
+projects therefore cannot share a list. The nested `rl-pi` directory keeps this extension's
+JSON state separate from the upstream extension's `.pi/todos` markdown files. A session named
+`config` uses a `sessions/` subdirectory so its list cannot overwrite `todos-config.json`.
+
+`/todos settings` writes `~/.pi/todos/rl-pi/<project>/todos-config.json`:
 
 | `taskScope` | file |
 |---|---|
-| `session` | `<cwd>/.pi/tasks/tasks-<sessionId>.json` (default) |
-| `project` | `<cwd>/.pi/tasks/tasks.json`, so a new session inherits the open work |
+| `session` | `~/.pi/todos/rl-pi/<project>/todos-<sessionId>.json` (default) |
+| `project` | `~/.pi/todos/rl-pi/<project>/todos.json`, so a new session inherits the open work |
 | `memory` | nothing on disk; the list ends with the session |
 
 Three more keys live in the same file, and `/todos settings` offers all three as menu
@@ -127,11 +132,16 @@ for that session only).
 | value | file |
 |---|---|
 | `off` | none — for CI and automation |
-| `/abs/x.json`, `./rel.json`, `~/x.json` | that file |
-| `sprint-1` | `~/.pi/tasks/sprint-1.json` — a named list several sessions can share |
+| `/abs/x.json`, `./rel.json`, `~/x.json` | that file; an explicit path still wins |
+| `~` | `~/.pi/todos/rl-pi/shared/default.json` |
+| `sprint-1` | `~/.pi/todos/rl-pi/shared/sprint-1.json` — a named list several sessions can share |
 
 A bare name becomes a filename, so it is reduced to a basename of safe characters:
-`PI_TODOS=../../etc/passwd` names a list, it does not point outside `~/.pi/tasks`.
+`PI_TODOS=../../etc/passwd` names a list, it does not point outside
+`~/.pi/todos/rl-pi/shared`.
+
+There is no automatic migration from the old `<cwd>/.pi/tasks` layout. Existing files
+there are left untouched and are not read.
 
 ## Finished work disappears, on purpose
 

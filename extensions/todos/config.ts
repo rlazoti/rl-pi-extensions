@@ -1,32 +1,38 @@
 /**
- * Where the task list lives, and the two settings that decide it.
+ * Where the todo list lives, and the settings that decide it.
  *
  * Everything here is a pure function of (cwd, session id, environment, config
  * file) plus one reader and one writer, so the whole matrix of storage modes is
  * testable without a running Pi:
  *
- * | scope     | file                                                  |
- * |-----------|---------------------------------------------------------|
- * | `memory`  | none — tasks die with the session                       |
- * | `session` | `<cwd>/.pi/tasks/tasks-<sessionId>.json` (default)      |
- * | `project` | `<cwd>/.pi/tasks/tasks.json`, shared by every session   |
+ * | scope     | file                                                        |
+ * |-----------|-------------------------------------------------------------|
+ * | `memory`  | none — todos die with the session                           |
+ * | `session` | `~/.pi/todos/rl-pi/<project>/todos-<sessionId>.json` (default) |
+ * | `project` | `~/.pi/todos/rl-pi/<project>/todos.json`, shared by sessions |
+ *
+ * `<project>` is a readable basename plus a hash of the absolute cwd. The hash
+ * prevents two projects with the same folder name from sharing a list. Settings
+ * live in `todos-config.json` in the same project directory. A session named
+ * `config` uses `sessions/` so its list cannot overwrite those settings.
  *
  * `PI_TODOS` overrides the file, and wins over the config:
  *
- * | value           | file                                            |
- * |-----------------|-------------------------------------------------|
- * | `off`           | none (CI, automation)                           |
- * | `/abs/x.json`   | that file                                       |
- * | `./rel.json`    | that file, resolved against the session cwd     |
- * | `~`             | `~/.pi/tasks/default.json`                    |
- * | `~/x.json`      | that file, under the home directory             |
- * | `sprint-1`      | `~/.pi/tasks/sprint-1.json` — a named shared list |
+ * | value           | file                                                     |
+ * |-----------------|----------------------------------------------------------|
+ * | `off`           | none (CI, automation)                                    |
+ * | `/abs/x.json`   | that file                                                |
+ * | `./rel.json`    | that file, resolved against the session cwd              |
+ * | `~`             | `~/.pi/todos/rl-pi/shared/default.json`                  |
+ * | `~/x.json`      | that file, under the home directory                      |
+ * | `sprint-1`      | `~/.pi/todos/rl-pi/shared/sprint-1.json` — a named shared list |
  *
  * A name is turned into a filename, so it is reduced to a basename of safe
  * characters first: `PI_TODOS=../../etc/passwd` names a list, it does not point
- * at a file outside `~/.pi/tasks`.
+ * at a file outside `~/.pi/todos/rl-pi/shared`.
  */
 
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -72,6 +78,10 @@ export interface StorePathInput {
 /** Environment variable that overrides the storage location. */
 export const ENV_VAR = "PI_TODOS";
 
+/** This extension's subtree, separate from the upstream extension's `.pi/todos`. */
+const GLOBAL_TODO_DIR = join(".pi", "todos", "rl-pi");
+const TODO_CONFIG_FILE = "todos-config.json";
+
 function safeScope(value: unknown): TaskScope | undefined {
 	return TASK_SCOPES.includes(value as TaskScope) ? (value as TaskScope) : undefined;
 }
@@ -85,14 +95,15 @@ function safeDensity(value: unknown): WidgetDensity | undefined {
 }
 
 /**
- * Read `<cwd>/.pi/tasks-config.json`. Unknown or malformed values are dropped
- * rather than trusted — this file is editable by hand, and a typo should fall
- * back to the default, not send tasks somewhere unexpected.
+ * Read the project's `todos-config.json` below the home directory. Unknown or
+ * malformed values are dropped rather than trusted — this file is editable by
+ * hand, and a typo should fall back to the default, not send todos somewhere
+ * unexpected. There is deliberately no project-local config fallback.
  */
-export function loadTodoConfig(cwd: string): TodoConfig {
+export function loadTodoConfig(cwd: string, homeDir = process.env.HOME ?? homedir()): TodoConfig {
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(join(cwd, ".pi", "tasks-config.json"), "utf-8"));
+		parsed = JSON.parse(readFileSync(todoConfigPath(cwd, homeDir), "utf-8"));
 	} catch {
 		return {};
 	}
@@ -110,8 +121,8 @@ export function loadTodoConfig(cwd: string): TodoConfig {
 }
 
 /** Write the config back. `loadTodoConfig` reads exactly this. */
-export function saveTodoConfig(cwd: string, config: TodoConfig): void {
-	const path = join(cwd, ".pi", "tasks-config.json");
+export function saveTodoConfig(cwd: string, config: TodoConfig, homeDir = process.env.HOME ?? homedir()): void {
+	const path = todoConfigPath(cwd, homeDir);
 	mkdirSync(dirname(path), { recursive: true });
 	const clean: TodoConfig = {};
 	const scope = safeScope(config.taskScope);
@@ -134,6 +145,24 @@ export function safeListName(value: string): string {
 	return cleaned.length > 0 ? cleaned : "default";
 }
 
+/** A stable, readable namespace for one absolute project directory. */
+export function projectNamespace(cwd: string): string {
+	const absolute = resolve(cwd);
+	const readable = safeListName(basename(absolute) || "project");
+	const digest = createHash("sha256").update(absolute).digest("hex").slice(0, 16);
+	return `${readable}-${digest}`;
+}
+
+/** The global directory containing one project's todos and settings. */
+export function projectTodosDir(cwd: string, homeDir = process.env.HOME ?? homedir()): string {
+	return join(homeDir, GLOBAL_TODO_DIR, projectNamespace(cwd));
+}
+
+/** The settings file for one project. */
+export function todoConfigPath(cwd: string, homeDir = process.env.HOME ?? homedir()): string {
+	return join(projectTodosDir(cwd, homeDir), TODO_CONFIG_FILE);
+}
+
 /**
  * The file this session should use, or undefined for an in-memory list.
  * `sessionId` is absent before the first session starts, which is what makes the
@@ -152,14 +181,19 @@ export function resolveStorePath(input: StorePathInput): string | undefined {
 		}
 		// `~/x` means the home directory, not the filesystem root: slicing one
 		// character would turn `~/board.json` into `/board.json`.
-		if (override === "~") return join(home, ".pi", "tasks", "default.json");
+		if (override === "~") return join(home, GLOBAL_TODO_DIR, "shared", "default.json");
 		if (override.startsWith("~/")) return resolve(home, override.slice(2));
-		return join(home, ".pi", "tasks", `${safeListName(override)}.json`);
+		return join(home, GLOBAL_TODO_DIR, "shared", `${safeListName(override)}.json`);
 	}
 
 	const scope = safeScope(input.config?.taskScope) ?? "session";
 	if (scope === "memory") return undefined;
-	if (scope === "project") return join(input.cwd, ".pi", "tasks", "tasks.json");
+	const projectDir = projectTodosDir(input.cwd, home);
+	if (scope === "project") return join(projectDir, "todos.json");
 	if (!input.sessionId) return undefined;
-	return join(input.cwd, ".pi", "tasks", `tasks-${safeListName(input.sessionId)}.json`);
+	const fileName = `todos-${safeListName(input.sessionId)}.json`;
+	// A user-supplied session id can be `config`. Keep that session in a
+	// subdirectory so it cannot overwrite the settings file beside it.
+	if (fileName === TODO_CONFIG_FILE) return join(projectDir, "sessions", fileName);
+	return join(projectDir, fileName);
 }

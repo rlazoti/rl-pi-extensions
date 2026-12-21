@@ -45,6 +45,7 @@ import {
 	REMINDER_INTERVAL_TURNS,
 	resolveStorePath,
 	saveTodoConfig,
+	todoConfigPath,
 	type TaskScope,
 } from "./config.js";
 import {
@@ -673,7 +674,7 @@ Examples: { "id": "t1", "status": "in_progress" } · { "id": "t1", "status": "co
 			}
 			if (wanted === "settings") {
 				if (!interactive) {
-					ctx.ui.notify("/todos settings needs an interactive session; the file is .pi/tasks-config.json.", "warning");
+					ctx.ui.notify(`/todos settings needs an interactive session; the file is ${todoConfigPath(cwd)}.`, "warning");
 					return;
 				}
 				await configure(ctx);
@@ -731,8 +732,8 @@ Examples: { "id": "t1", "status": "in_progress" } · { "id": "t1", "status": "co
 
 	/**
 	 * Storage and auto-clear, asked through the host's own selectors and written to
-	 * `<cwd>/.pi/tasks-config.json`. A cancelled prompt changes nothing: leaving the
-	 * menu is not an instruction to reconfigure.
+	 * the project's global `todos-config.json`. A cancelled prompt changes nothing:
+	 * leaving the menu is not an instruction to reconfigure.
 	 */
 	async function configure(ctx: ExtensionCommandContext): Promise<void> {
 		const before = { ...config };
@@ -741,7 +742,7 @@ Examples: { "id": "t1", "status": "in_progress" } · { "id": "t1", "status": "co
 			const mode = config.autoClearCompleted ?? "on_list_complete";
 			const nudged = config.planNudge !== false;
 			const density = config.widgetDensity ?? DEFAULT_WIDGET_DENSITY;
-			const heading = `Tasks · settings   file: ${store.path ?? "(in memory)"}   saved to: .pi/tasks-config.json`;
+			const heading = `Tasks · settings   file: ${store.path ?? "(in memory)"}   saved to: ${todoConfigPath(cwd)}`;
 			const choice = await ctx.ui.select(heading, [
 				`Task storage: ${scope}`,
 				`Auto-clear completed: ${mode}`,
