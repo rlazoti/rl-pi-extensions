@@ -212,6 +212,12 @@ export function getAvailableExtensions(monorepoRoot: string): ExtensionDescripto
 			description: "Powerline status bar in the editor border, with stash, model profiles and a welcome overlay",
 			path: join(monorepoRoot, "extensions", "powerline-footer"),
 		},
+		{
+			name: "token-speed",
+			label: "token-speed",
+			description: "Real-time tokens-per-second, time-to-first-token and streaming statistics in the status bar",
+			path: join(monorepoRoot, "extensions", "token-speed"),
+		},
 	];
 }
 
