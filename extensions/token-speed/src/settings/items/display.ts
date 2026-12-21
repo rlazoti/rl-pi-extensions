@@ -1,6 +1,6 @@
 import { ScalarSettingsItem } from "./scalar.js";
 
-export type DisplayMode = "tps" | "ttft" | "stats" | "full" | "prefill";
+export type DisplayMode = "tps" | "ttft" | "stats" | "full";
 
 export const DISPLAY_MODE_DEFAULT: DisplayMode = "tps";
 
@@ -9,11 +9,10 @@ const DISPLAY_LABELS: Record<DisplayMode, string> = {
   ttft: "Time-to-first-token",
   stats: "Token stats",
   full: "Full details",
-  prefill: "Prefill speed (estimated)",
 };
 
 /**
- * Enum setting: display mode (tps / ttft / stats / full / prefill).
+ * Enum setting: display mode (tps / ttft / stats / full).
  *
  * Uses ScalarSettingsItem with `labels` for dropdown display.
  */

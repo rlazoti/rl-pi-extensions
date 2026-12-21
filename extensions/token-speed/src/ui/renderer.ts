@@ -84,13 +84,11 @@ export class Renderer {
     config ??= this.settings.resolveConfig(ctx.model?.provider);
     const theme = ctx.ui.theme;
 
-    const isPrefill = config.display === "prefill";
-    const tps = isPrefill ? this.engine.prefillTps : this.engine.tps;
-    const measurement =
-      isPrefill && tps <= 0 ? "--" : `${tps.toFixed(1)} tok/s`;
+    // Render TPS first
+    const { tps } = this.engine;
+    const measurement = `${tps.toFixed(1)} tok/s`;
 
-    const color =
-      isPrefill && tps <= 0 ? "" : this.getColor(config, tps);
+    const color = this.getColor(config, tps);
     // Theme color names resolve against the active theme at render time;
     // hex values use truecolor escapes.
     const displayValue = isValidTheme(color)
@@ -106,9 +104,7 @@ export class Renderer {
     });
 
     const icon = config.icon ? `${config.icon}` : "";
-    const prefixLabel =
-      isPrefill && config.prefix === "TPS" ? "Prefill (est.)" : config.prefix;
-    const label = prefixLabel ? `${prefixLabel}:` : "";
+    const label = config.prefix ? `${config.prefix}:` : "";
     const prefix = theme.fg(
       "dim",
       `${icon}${icon && label ? " " : ""}${label}`,
@@ -216,7 +212,6 @@ export class Renderer {
       tokens: number,
       elapsed: number,
       opts: StatsFormatOptions,
-      prefillTps: number,
     ) => string
   > = {
     tps: () => "\u200b",
@@ -236,7 +231,7 @@ export class Renderer {
       const close = this.colorOrTheme(")", "", opts);
       return ` ${open}${this.formatStats(tokens, elapsed, opts)}${close}\u200b`;
     },
-    full: (ttft, tokens, elapsed, opts, prefillTps) => {
+    full: (ttft, tokens, elapsed, opts) => {
       const open = this.colorOrTheme("(", "", opts);
       const stats = this.formatStats(tokens, elapsed, opts);
       const sep = this.colorOrTheme(" · ", "", opts);
@@ -246,18 +241,9 @@ export class Renderer {
         opts.displayColors?.ttft ?? "",
         opts,
       );
-      const prefillLabel = this.colorOrTheme("Prefill (est.): ", "", opts);
-      const prefillValue = this.colorOrTheme(
-        Number.isFinite(prefillTps) && prefillTps > 0
-          ? `${prefillTps.toFixed(1)} tok/s`
-          : "--",
-        "",
-        opts,
-      );
       const close = this.colorOrTheme(")", "", opts);
-      return ` ${open}${stats}${sep}${ttftLabel}${val}${sep}${prefillLabel}${prefillValue}${close}\u200b`;
+      return ` ${open}${stats}${sep}${ttftLabel}${val}${close}\u200b`;
     },
-    prefill: () => "\u200b",
   };
 
   /**
@@ -268,19 +254,8 @@ export class Renderer {
    * @returns The suffix to append
    */
   private buildSuffix(display: DisplayMode, opts: StatsFormatOptions): string {
-    const {
-      ttft,
-      tokenCount: tokens,
-      elapsedSeconds: elapsed,
-      prefillTps,
-    } = this.engine;
-    return this.RENDER_SUFFIXES[display](
-      ttft,
-      tokens,
-      elapsed,
-      opts,
-      prefillTps,
-    );
+    const { ttft, tokenCount: tokens, elapsedSeconds: elapsed } = this.engine;
+    return this.RENDER_SUFFIXES[display](ttft, tokens, elapsed, opts);
   }
 
   /**
@@ -292,11 +267,7 @@ export class Renderer {
     const theme = ctx.ui.theme;
     const config = this.settings.resolveConfig(ctx.model?.provider);
     const icon = config.icon ? `${config.icon}` : "";
-    const prefixLabel =
-      config.display === "prefill" && config.prefix === "TPS"
-        ? "Prefill (est.)"
-        : config.prefix;
-    const label = prefixLabel ? `${prefixLabel}:` : "";
+    const label = config.prefix ? `${config.prefix}:` : "";
     const prefix = theme.fg(
       "dim",
       `${icon}${icon && label ? " " : ""}${label}`,

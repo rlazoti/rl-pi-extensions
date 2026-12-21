@@ -359,7 +359,6 @@ describe("Renderer", () => {
       ["ttft", "ttft"],
       ["stats", "stats"],
       ["full", "full"],
-      ["prefill", "prefill"],
     ])("renders suffix for display mode '%s'", (mode: string) => {
       const setStatusSpy = vi.spyOn(ctx.ui, "setStatus");
       configRef.current = makeConfig({ display: mode as any });
@@ -371,34 +370,6 @@ describe("Renderer", () => {
       expect(setStatusSpy).toHaveBeenCalled();
     });
 
-    it("renders prefill speed instead of decode speed in prefill mode", () => {
-      configRef.current = makeConfig({ display: "prefill" });
-      renderer = new Renderer(engine, settings as any);
-      engine["_tps"] = 30;
-      engine["_prefillStart"] = 1000;
-      engine["_prefillEnd"] = 3000;
-      engine["_prefillTokens"] = 125;
-      const setStatusSpy = vi.spyOn(ctx.ui, "setStatus");
-
-      (renderer as any).render(ctx);
-
-      const text = setStatusSpy.mock.calls[0][1] as string;
-      expect(text).toContain("Prefill (est.):");
-      expect(text).toContain("62.5 tok/s");
-      expect(text).not.toContain("30.0 tok/s");
-    });
-
-    it("renders an unavailable prefill value as a dash", () => {
-      configRef.current = makeConfig({ display: "prefill" });
-      renderer = new Renderer(engine, settings as any);
-      const setStatusSpy = vi.spyOn(ctx.ui, "setStatus");
-
-      (renderer as any).render(ctx);
-
-      const text = setStatusSpy.mock.calls[0][1] as string;
-      expect(text).toContain("Prefill (est.): --");
-      expect(text).not.toContain("0.0 tok/s");
-    });
   });
 
   // ---- getColor ----
@@ -543,29 +514,20 @@ describe("Renderer", () => {
       expect(suffix).toContain(".0s");
     });
 
-    it('includes stats, TTFT, and prefill for "full" mode', () => {
+    it('includes stats and TTFT for "full" mode without prefill', () => {
       engine["_tokenCount"] = 200;
       engine["_startTime"] = Date.now() - 5000;
       engine["_endTime"] = Date.now();
       engine["_ttftEnd"] = 300;
       engine["_ttftStart"] = 0;
-      const suffix = (renderer as any).buildSuffix("full", opts);
-      expect(suffix).toContain("200 tok in");
-      expect(suffix).toContain(".0s");
-      expect(suffix).toContain("TTFT: 300 ms");
-    });
-
-    it("includes the estimated prefill rate in full mode", () => {
       engine["_prefillStart"] = 1000;
       engine["_prefillEnd"] = 3000;
       engine["_prefillTokens"] = 125;
       const suffix = (renderer as any).buildSuffix("full", opts);
-      expect(suffix).toContain("Prefill (est.): 62.5 tok/s");
-    });
-
-    it("shows an unavailable prefill value in full mode", () => {
-      const suffix = (renderer as any).buildSuffix("full", opts);
-      expect(suffix).toContain("Prefill (est.): --");
+      expect(suffix).toContain("200 tok in");
+      expect(suffix).toContain(".0s");
+      expect(suffix).toContain("TTFT: 300 ms");
+      expect(suffix).not.toContain("Prefill");
     });
   });
 
@@ -645,18 +607,6 @@ describe("Renderer", () => {
       expect(setStatusSpy).toHaveBeenCalledWith(STATUS_KEY, "🔥 Speed: --");
     });
 
-    it("uses a prefill label in prefill mode", () => {
-      const setStatusSpy = vi.spyOn(ctx.ui, "setStatus");
-      configRef.current = makeConfig({ display: "prefill" });
-      renderer = new Renderer(engine, settings as any);
-
-      renderer.initialize(ctx);
-
-      expect(setStatusSpy).toHaveBeenCalledWith(
-        STATUS_KEY,
-        "⚡ Prefill (est.): --",
-      );
-    });
   });
 
   // ---- resetThrottle ----

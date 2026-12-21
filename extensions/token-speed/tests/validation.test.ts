@@ -4,6 +4,7 @@ import {
   MAX_SLIDING_WINDOW,
   MIN_SLIDING_WINDOW,
 } from "../src/config/constants.ts";
+import { SettingsValidator } from "../src/config/settings-validator.ts";
 import { OverrideValidator } from "../src/settings/items/override-validator.ts";
 import {
   isValidHex,
@@ -88,6 +89,16 @@ describe("validateConfig", () => {
   it("corrects an invalid display mode to the default", () => {
     const defaults = settings.getDefaultConfig();
     expect(defaults.display).toBe("tps");
+  });
+
+  it("falls back to TPS for a saved prefill display mode", () => {
+    const validator = new SettingsValidator();
+    const result = validator.validateConfig({
+      ...settings.getDefaultConfig(),
+      display: "prefill",
+    } as any);
+
+    expect(result.config.display).toBe("tps");
   });
 
   it("corrects an invalid countStrategy to the default", () => {
