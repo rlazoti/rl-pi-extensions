@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **token-speed:** Ported `gsanhueza/pi-token-speed` as a managed extension. It shows real-time TPS, TTFT and streaming statistics, with `/tps` settings, per-provider overrides and the upstream MIT license. The upstream suite and a managed entry-point smoke test run through the repository's Node test adapter; Pi 1.10.0 readonly render arrays are handled without changing rendering behavior.
+
 ## [1.15.0] - 2026-12-17
 
 ### Added

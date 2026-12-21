@@ -23,6 +23,7 @@ Personal Pi coding agent extensions, managed as a single package with a TUI for 
 | **[catchup](extensions/catchup/README.md)** | `/catchup`: see which local commits since your session's Git checkpoint touch files you were working on |
 | **[open-worktree](extensions/open-worktree/README.md)** | `/inspect` or `ctrl+alt+e`: open your editor (`et .` by default) in the worktree this session worked in, guessed from its tool calls and confirmed in a picker. `/inspect-changes` or `ctrl+alt+g` opens the same worktree for review (magit-status by default). Takes over Pi's screen, opens a tmux split or window, or starts a GUI client in the background |
 | **[powerline-footer](extensions/powerline-footer/README.md)** | Powerline-style status bar drawn in the editor's top border: seven presets, per-segment theming, `Alt+S` stash with a 12-entry history, model profiles on `Alt+Shift+Tab`, a welcome overlay that says what loaded. Git status is fetched off the render path with a 5s TTL and `GIT_OPTIONAL_LOCKS=0`, so a repaint never blocks or touches your index. The `dev_tree` segment is off until you point it at your own layout (`powerlineDevRoot`) |
+| **[token-speed](extensions/token-speed/README.md)** | Real-time tokens-per-second, time-to-first-token and streaming statistics in the status bar. `/tps` opens the settings menu and `/tps overrides` manages per-provider overrides. Ported from `gsanhueza/pi-token-speed` under its MIT license |
 
 ## Usage
 
