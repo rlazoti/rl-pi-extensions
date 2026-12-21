@@ -13,23 +13,38 @@ import { SlidingWindow } from "./sliding-window.js";
 
 const TOKEN_REGEX = /\w+|[^\s\w]/g;
 
+/** The prompt-token fields used by the prefill estimate. */
+export interface PromptUsage {
+  input?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  output?: number;
+}
+
 export class TokenSpeedEngine {
   private _isStreaming = false;
   private _isPaused = false;
 
   private _tokenCount = 0;
+  private _messageTokenCount = 0;
+  private _messageOpen = false;
+  private _hasIncompleteProviderUsage = false;
   private _startTime = 0;
   private _endTime = 0;
 
   private _ttftStart = 0;
   private _ttftEnd = 0;
 
+  private _prefillStart = 0;
+  private _prefillEnd = 0;
+  private _prefillTokens = 0;
+
   private _startPause = 0;
   private _pausedMs = 0;
 
   private _tps = 0;
   private _countedUsageOutput = 0;
-  private _fallbackTokens = 0;
+  private _providerTokensActive = false;
 
   private _slidingWindow: SlidingWindow;
   private _useProviderTokens = USE_PROVIDER_TOKENS_DEFAULT;
@@ -50,6 +65,10 @@ export class TokenSpeedEngine {
    */
   initialize(): void {
     this._providerId = undefined;
+    this._hasIncompleteProviderUsage = false;
+    this._prefillStart = 0;
+    this._prefillEnd = 0;
+    this._prefillTokens = 0;
     this.applyConfig(this.settings.getConfig());
   }
 
@@ -96,41 +115,119 @@ export class TokenSpeedEngine {
    *
    * @param delta The delta string (text, thinking, or tool-call).
    * @param usageOutput Provider-reported cumulative output-token count (optional).
+   * @param usage Provider prompt usage, when supplied with the delta (optional).
    */
-  recordDelta(delta: string, usageOutput?: number): void {
+  recordDelta(
+    delta: string,
+    usageOutput?: number,
+    usage?: PromptUsage,
+  ): void {
     if (!this._isStreaming) return;
     if (this._isPaused) this.resume();
+    if (usage !== undefined) this.stopPrefill(usage);
 
-    const shouldUseProviderTokens =
+    if (
       this._useProviderTokens &&
       usageOutput !== undefined &&
-      usageOutput > this._countedUsageOutput;
+      Number.isFinite(usageOutput) &&
+      usageOutput >= 0 &&
+      usageOutput > this._countedUsageOutput
+    ) {
+      const firstProviderReport = !this._providerTokensActive;
+      const providerDelta = firstProviderReport
+        ? usageOutput
+        : usageOutput - this._countedUsageOutput;
 
-    if (shouldUseProviderTokens) {
-      // Reconcile with tokens already counted by the fallback path so the
-      // first usage report snaps the total instead of stacking on top of it.
-      const providerDelta =
-        usageOutput - this._countedUsageOutput - this._fallbackTokens;
-      this._fallbackTokens = 0;
-      this._countedUsageOutput = usageOutput;
-      this.recordTokens(providerDelta);
+      if (firstProviderReport) {
+        // Replace this response's fallback estimate with the authoritative
+        // provider count. The sliding window must not retain the old estimate.
+        this._tokenCount = Math.max(
+          0,
+          this._tokenCount + usageOutput - this._messageTokenCount,
+        );
+        this._messageTokenCount = usageOutput;
+        this._slidingWindow.reset();
+        this._providerTokensActive = true;
+        this._countedUsageOutput = usageOutput;
+        this.recordWindow(usageOutput);
+      } else {
+        this._tokenCount += providerDelta;
+        this._messageTokenCount += providerDelta;
+        this._countedUsageOutput = usageOutput;
+        this.recordWindow(providerDelta);
+      }
       return;
     }
+
+    // A provider count is authoritative once it has been observed. A repeated
+    // or missing count must not add another token on top of that count.
+    if (this._providerTokensActive) return;
 
     // Fallback: estimate or direct counting
     const tokens =
       this._countStrategy === "estimate" ? this.estimateTokens(delta) : 1;
-    this._fallbackTokens += tokens;
     this.recordTokens(tokens);
+  }
+
+  /**
+   * Starts per-response accounting without resetting the agent-run timer.
+   * Provider usage is cumulative per assistant response, not per agent run.
+   */
+  startMessage(): void {
+    this._messageOpen = true;
+    this._messageTokenCount = 0;
+    this._countedUsageOutput = 0;
+    this._providerTokensActive = false;
+    this._slidingWindow.reset();
+    this._tps = 0;
+  }
+
+  /**
+   * Reconciles the current response and excludes the gap before the next one.
+   */
+  finishMessage(outputTokens?: number): void {
+    if (outputTokens !== undefined) this.reconcileMessage(outputTokens);
+    this._messageOpen = false;
+    this.pause();
+  }
+
+  private reconcileMessage(outputTokens: number): void {
+    const hasLowerProviderCount =
+      this._providerTokensActive && outputTokens < this._messageTokenCount;
+    if (
+      !this._messageOpen ||
+      !Number.isFinite(outputTokens) ||
+      outputTokens < 0 ||
+      (outputTokens === 0 && this._messageTokenCount > 0) ||
+      hasLowerProviderCount
+    ) {
+      // Some providers leave usage at zero or omit fields in the final
+      // report. Keep the live count instead of erasing real deltas.
+      if (hasLowerProviderCount) this._hasIncompleteProviderUsage = true;
+      return;
+    }
+    this._tokenCount = Math.max(
+      0,
+      this._tokenCount + outputTokens - this._messageTokenCount,
+    );
+    this._messageTokenCount = outputTokens;
+    this._messageOpen = false;
+    this._countedUsageOutput = outputTokens;
+    this._providerTokensActive = false;
   }
 
   /**
    * Snap the total to the authoritative usage so the final average is exact.
    *
-   * @param tokens The authoritative token count from the message end event.
+   * @param tokens The authoritative token count from the agent end event.
    */
   reconcileTotal(tokens: number): void {
-    if (tokens > 0) this._tokenCount = tokens;
+    if (tokens > 0 && !this._hasIncompleteProviderUsage) {
+      this._tokenCount = tokens;
+      this._messageTokenCount = 0;
+      this._messageOpen = false;
+      this._providerTokensActive = false;
+    }
   }
 
   /**
@@ -152,8 +249,15 @@ export class TokenSpeedEngine {
    */
   get elapsedMs(): number {
     if (this._startTime === 0) return 0;
-    if (this.isStreaming) return this.now() - this._startTime - this._pausedMs;
-    return this._endTime - this._startTime - this._pausedMs;
+    const now = this.now();
+    const end = this.isStreaming ? now : this._endTime;
+    const activePause = this._isPaused
+      ? Math.max(0, now - this._startPause)
+      : 0;
+    return Math.max(
+      0,
+      end - this._startTime - this._pausedMs - activePause,
+    );
   }
 
   /** Returns elapsed seconds since stream start (0 if not started). */
@@ -196,6 +300,23 @@ export class TokenSpeedEngine {
     return Math.max(this._ttftEnd - this._ttftStart, 0);
   }
 
+  /** Request-to-first-content time in milliseconds, when available. */
+  get prefillMs(): number {
+    if (this._prefillStart === 0 || this._prefillEnd === 0) return 0;
+    return Math.max(this._prefillEnd - this._prefillStart, 0);
+  }
+
+  /** Prompt tokens used by the latest prefill estimate. */
+  get prefillTokens(): number {
+    return this._prefillTokens;
+  }
+
+  /** Estimated prompt tokens per second, or 0 when unavailable. */
+  get prefillTps(): number {
+    if (this.prefillMs <= 0 || this._prefillTokens <= 0) return 0;
+    return this._prefillTokens / (this.prefillMs / 1000);
+  }
+
   /**
    * Starts a new streaming session.
    */
@@ -203,6 +324,9 @@ export class TokenSpeedEngine {
     if (this._isStreaming) return;
 
     this._tokenCount = 0;
+    this._messageTokenCount = 0;
+    this._messageOpen = true;
+    this._hasIncompleteProviderUsage = false;
     this._isPaused = false;
     this._startPause = 0;
     this._isStreaming = true;
@@ -210,7 +334,7 @@ export class TokenSpeedEngine {
     this._endTime = this.now();
     this._slidingWindow.reset();
     this._countedUsageOutput = 0;
-    this._fallbackTokens = 0;
+    this._providerTokensActive = false;
     this._tps = 0;
     this._pausedMs = 0;
     // Note: TTFT fields are deliberately NOT reset here — nor in stop().
@@ -240,13 +364,56 @@ export class TokenSpeedEngine {
     this._ttftEnd = this.now();
   }
 
+  /** Starts timing a provider request for the prefill estimate. */
+  startPrefill(): void {
+    this._prefillStart = this.now();
+    this._prefillEnd = 0;
+    this._prefillTokens = 0;
+  }
+
+  /**
+   * Stops the request timer at the first content event and records any prompt
+   * usage supplied with that event.
+   */
+  stopPrefill(usage?: PromptUsage): void {
+    if (this._prefillStart !== 0 && this._prefillEnd === 0) {
+      this._prefillEnd = this.now();
+    }
+    this.updatePrefillUsage(usage);
+  }
+
+  /** Reconciles prefill usage when the final assistant message arrives. */
+  reconcilePrefill(usage?: PromptUsage): void {
+    this.updatePrefillUsage(usage);
+  }
+
+  private updatePrefillUsage(usage?: PromptUsage): void {
+    if (!usage) return;
+    let tokens = 0;
+    for (const value of [usage.input, usage.cacheRead, usage.cacheWrite]) {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        tokens += value;
+      }
+    }
+    // Pi normalizes input as uncached tokens; cache fields are separate.
+    // Keep the largest complete count when a later report omits a field.
+    if (tokens > 0) {
+      this._prefillTokens = Math.max(this._prefillTokens, tokens);
+    }
+  }
+
   /**
    * Stops streaming.
    */
   stop(): void {
+    if (!this._isStreaming) return;
     this._isStreaming = false;
     this._endTime = this.now();
-    if (this._isPaused) this._pausedMs += this._endTime - this._startPause;
+    if (this._isPaused) {
+      this._pausedMs += Math.max(0, this._endTime - this._startPause);
+      this._isPaused = false;
+      this._startPause = 0;
+    }
     this._slidingWindow.reset();
   }
 
@@ -255,6 +422,7 @@ export class TokenSpeedEngine {
    * The next `recordDelta` will call `resume()`.
    */
   pause(): void {
+    if (!this._isStreaming || this._isPaused) return;
     this._isPaused = true;
     this._startPause = this.now();
   }
@@ -263,8 +431,10 @@ export class TokenSpeedEngine {
    * Resumes the timer, updating the paused time.
    */
   private resume(): void {
+    if (!this._isPaused) return;
+    this._pausedMs += Math.max(0, this.now() - this._startPause);
     this._isPaused = false;
-    this._pausedMs += this.now() - this._startPause;
+    this._startPause = 0;
   }
 
   /**
@@ -276,8 +446,14 @@ export class TokenSpeedEngine {
     if (!this._isStreaming || tokens <= 0) return;
 
     this._tokenCount += tokens;
-    this._slidingWindow.record(tokens, this.now());
-    this._tps = this._slidingWindow.getTps(this.now());
+    this._messageTokenCount += tokens;
+    this.recordWindow(tokens);
+  }
+
+  private recordWindow(tokens: number): void {
+    const timestamp = this.now();
+    if (tokens > 0) this._slidingWindow.record(tokens, timestamp);
+    this._tps = this._slidingWindow.getTps(timestamp);
   }
 
   /**

@@ -92,7 +92,7 @@ describe("validateConfig", () => {
 
   it("corrects an invalid countStrategy to the default", () => {
     const defaults = settings.getDefaultConfig();
-    expect(defaults.countStrategy).toBe("direct");
+    expect(defaults.countStrategy).toBe("estimate");
   });
 
   it("corrects an invalid endTpsBehavior to the default", () => {

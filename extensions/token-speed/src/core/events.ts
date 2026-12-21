@@ -4,7 +4,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { SettingsProvider } from "../config/types.js";
 import { Renderer } from "../ui/renderer.js";
-import { TokenSpeedEngine } from "./engine.js";
+import { TokenSpeedEngine, type PromptUsage } from "./engine.js";
 import type { MessageUpdatePayload } from "./message-handler.js";
 import { MessageHandlerRegistry } from "./message-handler.js";
 import {
@@ -68,6 +68,11 @@ export class EventManager {
     this.engine.stop();
   }
 
+  /** Starts timing the next provider request. */
+  handleBeforeProviderRequest(): void {
+    this.engine.startPrefill();
+  }
+
   /**
    * Starts TTFT measurement for user messages and begins streaming for assistant messages.
    *
@@ -76,6 +81,24 @@ export class EventManager {
   handleMessageStart(event: { message?: { role?: string } }): void {
     if (event.message?.role === "user") {
       this.engine.startTTFT();
+      // Fallback for hosts without before_provider_request. The request hook
+      // replaces this timer with the actual request start when available.
+      this.engine.startPrefill();
+    }
+    if (event.message?.role === "assistant") {
+      this.engine.startMessage();
+    }
+  }
+
+  /**
+   * Finalizes one assistant response and excludes the inter-response gap.
+   */
+  handleMessageEnd(event: {
+    message?: { role?: string; usage?: PromptUsage };
+  }): void {
+    if (event.message?.role === "assistant") {
+      this.engine.reconcilePrefill(event.message.usage);
+      this.engine.finishMessage(event.message.usage?.output);
     }
   }
 
@@ -99,20 +122,42 @@ export class EventManager {
    * @param ctx The Pi extension context.
    */
   handleAgentEnd(event: AgentEndEvent, ctx: ExtensionContext): void {
+    // message_end normally supplies this usage. Keep a final fallback for
+    // hosts that omit that event.
+    for (let i = event.messages.length - 1; i >= 0; i--) {
+      const message = event.messages[i];
+      if (message.role === "assistant") {
+        this.engine.reconcilePrefill(message.usage);
+        break;
+      }
+    }
     this.engine.stop();
 
-    // Only assistant and toolResult messages carry usage data
-    const outputTokens = event.messages.reduce((acc, curr) => {
-      if (curr.role === "assistant") {
-        return acc + curr.usage.output;
+    // Tool execution output is not decode output. Count only assistant
+    // responses in the decode average. A missing or zero report can mean
+    // that the provider did not supply usage, so do not replace fallback
+    // counts for the other responses with an incomplete total.
+    let outputTokens = 0;
+    let assistantCount = 0;
+    let hasCompleteOutputUsage = true;
+    for (const message of event.messages) {
+      if (message.role !== "assistant") continue;
+      assistantCount++;
+      const output = message.usage?.output;
+      if (
+        typeof output !== "number" ||
+        !Number.isFinite(output) ||
+        output <= 0
+      ) {
+        hasCompleteOutputUsage = false;
+      } else {
+        outputTokens += output;
       }
-      if (curr.role === "toolResult") {
-        return acc + (curr.usage?.output ?? 0);
-      }
-      return acc;
-    }, 0);
+    }
 
-    this.engine.reconcileTotal(outputTokens);
+    if (assistantCount > 0 && hasCompleteOutputUsage) {
+      this.engine.reconcileTotal(outputTokens);
+    }
     this.renderer.resetThrottle();
     this.renderer.update(ctx);
   }

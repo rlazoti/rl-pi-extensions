@@ -2,11 +2,11 @@ import { ScalarSettingsItem } from "./scalar.js";
 
 export type CountStrategy = "estimate" | "direct";
 
-export const COUNT_STRATEGY_DEFAULT: CountStrategy = "direct";
+export const COUNT_STRATEGY_DEFAULT: CountStrategy = "estimate";
 
 const COUNT_STRATEGY_LABELS: Record<CountStrategy, string> = {
-  estimate: "Estimate (calculated)",
-  direct: "Direct (accurate)",
+  estimate: "Estimate (fallback)",
+  direct: "Direct (one per delta)",
 };
 
 /**
@@ -18,7 +18,7 @@ export class CountStrategySettingsItem extends ScalarSettingsItem<CountStrategy>
       id: "countStrategy",
       label: "Count strategy",
       description:
-        "Direct counting (server streams tokens) vs estimate counting (server streams chunks)",
+        "Fallback counting when provider counts are unavailable: one per delta or an estimate from text",
       default: COUNT_STRATEGY_DEFAULT,
       labels: COUNT_STRATEGY_LABELS,
     });

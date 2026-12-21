@@ -21,7 +21,8 @@ export class StreamStartHandler implements MessageHandler {
     this.getProvider = getProvider;
   }
 
-  handle(_event: MessageUpdatePayload, ctx: ExtensionContext): void {
+  handle(event: MessageUpdatePayload, ctx: ExtensionContext): void {
+    this.engine.stopPrefill(event.assistantMessageEvent.partial?.usage);
     this.engine.applyProvider(this.getProvider(ctx));
     this.engine.stopTTFT();
     this.engine.start();
@@ -50,6 +51,7 @@ export class DeltaHandler implements MessageHandler {
     this.engine.recordDelta(
       event.assistantMessageEvent.delta ?? "",
       event.assistantMessageEvent.partial?.usage?.output,
+      event.assistantMessageEvent.partial?.usage,
     );
     this.renderer.update(ctx);
   }
@@ -84,6 +86,7 @@ export class ToolcallDeltaHandler implements MessageHandler {
     this.engine.recordDelta(
       event.assistantMessageEvent.delta ?? "",
       event.assistantMessageEvent.partial?.usage?.output,
+      event.assistantMessageEvent.partial?.usage,
     );
     this.renderer.update(ctx);
   }

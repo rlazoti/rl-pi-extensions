@@ -75,6 +75,11 @@ describe("TokenSpeedEngine", () => {
   // ── direct counting ───────────────────────────────────────────────────
 
   describe("direct counting", () => {
+    beforeEach(() => {
+      (engine as unknown as { _countStrategy: string })._countStrategy =
+        "direct";
+    });
+
     it("counts one token per delta", () => {
       deltas(10);
       expect(engine.tokenCount).toBe(10);
@@ -119,8 +124,11 @@ describe("TokenSpeedEngine", () => {
       const prov = new TimeMockedEngine(settings, 1000);
       prov.initialize();
       prov.start();
-      // useProviderTokens is false by default: usageOutput is ignored and
-      // the delta counts as 1 direct token
+      (prov as unknown as { _useProviderTokens: boolean })._useProviderTokens =
+        false;
+      (prov as unknown as { _countStrategy: string })._countStrategy =
+        "direct";
+      // Provider usage is ignored when disabled: the delta counts as 1 direct token.
       prov.recordDelta("x", 5);
       expect(prov.tokenCount).toBe(1);
     });
@@ -136,15 +144,16 @@ describe("TokenSpeedEngine", () => {
       expect(prov.tokenCount).toBe(18);
     });
 
-    it("falls back to direct counting for non-increasing usage reports", () => {
+    it("does not stack fallback tokens after a provider count", () => {
       const prov = new TimeMockedEngine(settings, 1000);
       prov.initialize();
       prov.start();
       (prov as unknown as { _useProviderTokens: boolean })._useProviderTokens =
         true;
       prov.recordDelta("x", 10); // +10 (provider)
-      prov.recordDelta("x", 10); // no increment → 1 direct token
-      prov.recordDelta("x", 25); // +15 (provider), minus the 1 fallback token
+      prov.recordDelta("x", 10); // no increment → no additional token
+      expect(prov.tokenCount).toBe(10);
+      prov.recordDelta("x", 25); // +15 (provider)
       expect(prov.tokenCount).toBe(25);
     });
 

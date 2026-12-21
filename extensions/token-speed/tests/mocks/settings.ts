@@ -9,8 +9,8 @@ import type {
 export const defaultConfig: TokenSpeedConfig = {
   display: "tps",
   slidingWindow: 5000,
-  useProviderTokens: false,
-  countStrategy: "direct",
+  useProviderTokens: true,
+  countStrategy: "estimate",
   endTpsBehavior: "average",
   icon: "⚡",
   prefix: "TPS",

@@ -1,6 +1,6 @@
 import { ScalarSettingsItem } from "./scalar.js";
 
-export const USE_PROVIDER_TOKENS_DEFAULT = false;
+export const USE_PROVIDER_TOKENS_DEFAULT = true;
 
 /**
  * Boolean toggle: use the provider's token count vs the extension's counter.
@@ -13,7 +13,7 @@ export class UseProviderTokensSettingsItem extends ScalarSettingsItem<boolean> {
       id: "useProviderTokens",
       label: "Use provider tokens",
       description:
-        "Use the provider's token count instead of this extension's counter",
+        "Prefer provider-reported output token counts and use the configured fallback until they are available",
       default: USE_PROVIDER_TOKENS_DEFAULT,
       toggle: ["On", "Off"],
     });

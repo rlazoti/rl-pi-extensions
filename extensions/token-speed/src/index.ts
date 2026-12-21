@@ -37,8 +37,16 @@ export default async (pi: ExtensionAPI) => {
   });
 
   // Streaming lifecycle
+  pi.on("before_provider_request", () => {
+    eventManager.handleBeforeProviderRequest();
+  });
+
   pi.on("message_start", (event) => {
     eventManager.handleMessageStart(event);
+  });
+
+  pi.on("message_end", (event) => {
+    eventManager.handleMessageEnd(event);
   });
 
   pi.on("message_update", (event, ctx: ExtensionContext) => {

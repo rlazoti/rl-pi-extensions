@@ -32,6 +32,8 @@ test("the managed entry point registers commands and lifecycle handlers", async 
     assert.deepEqual([...commands.keys()], ["tps"]);
     assert.deepEqual([...handlers.keys()].sort(), [
       "agent_end",
+      "before_provider_request",
+      "message_end",
       "message_start",
       "message_update",
       "session_shutdown",

@@ -2,18 +2,19 @@
 
 Ported from [gsanhueza/pi-token-speed](https://github.com/gsanhueza/pi-token-speed) (MIT; see `LICENSE.md`).
 
-A [Pi Coding Agent](https://pi.dev/) extension that displays real-time **tokens-per-second (TPS)** performance metrics in the status bar while the AI is streaming responses.
+A [Pi Coding Agent](https://pi.dev/) extension that displays real-time **decode tokens-per-second (TPS)** and estimated **prefill speed** in the status bar while the AI is processing a request.
 
 > **Note:** This extension does not load anymore on `omp` (oh-my-pi), as `omp` v19.2+ [blocks `@earendil-works/pi-tui`](https://github.com/can1357/oh-my-pi/blob/main/docs/extensions.md#migrating-from-pi-tui). See [#24](https://github.com/gsanhueza/pi-token-speed/issues/24#issuecomment-7500683987) for a workaround.
 
 ## Features
 
-- **Real-time TPS tracking** — measures token throughput as the assistant generates text and thinking content
+- **Real-time decode TPS tracking** — measures output-token throughput as the assistant generates text, thinking, and tool-call content
+- **Estimated prefill speed** — divides prompt tokens by request-to-first-content time
 - **Time-to-first-token (TTFT)** — measures latency from user message to the first token being generated
 - **Configurable sliding window** — adjust the window size to suit your server speed (default: 1s)
 - **Color-coded speed indicators** — visual feedback based on performance thresholds
 - **Configurable update interval** — throttle status bar updates to reduce visual flickering
-- **Provider-reported counting** — opt in to using provider-reported counts (e.g. Anthropic, OpenAI) instead of the extension's own counter
+- **Provider-reported counting** — prefers provider-reported output counts, with the extension's own counter as fallback
 - **Per-provider overrides** — different thresholds, display mode, etc. per provider (e.g. `anthropic` vs `openai`)
 - **Fully configurable** — customize display, thresholds and colors via `~/.pi/agent/settings.json`
 
@@ -56,8 +57,8 @@ You can customize the display, speed thresholds and colors by adding a `tokenSpe
       "blazing": "#44ddff"
     },
     "display": "tps",
-    "useProviderTokens": false,
-    "countStrategy": "direct",
+    "useProviderTokens": true,
+    "countStrategy": "estimate",
     "endTpsBehavior": "average",
     "icon": "⚡",
     "prefix": "TPS",
@@ -135,9 +136,9 @@ Invalid configuration values are automatically corrected to their defaults. A wa
 | `colors.fast`        | color (hex or theme name)      | `"#00ff88"` | Color for fast tier                                                                                                      |
 | `colors.blazing`     | color (hex or theme name)      | `"#44ddff"` | Color for blazing tier                                                                                                   |
 | `slidingWindow`      | number                         | `1000`      | Sliding window duration in ms                                                                                            |
-| `display`            | `tps`, `ttft`, `stats`, `full` | `tps`       | Display mode (see [Display Modes](#display-modes))                                                                       |
-| `useProviderTokens`  | boolean                        | `false`     | Opt-in: use provider-reported count instead of the extension one                                                         |
-| `countStrategy`      | `estimate`, `direct`           | `direct`    | Token counting strategy used by the extension's own counter                                                              |
+| `display`            | `tps`, `ttft`, `stats`, `full`, `prefill` | `tps` | Display mode (see [Display Modes](#display-modes))                                                                       |
+| `useProviderTokens`  | boolean                        | `true`      | Prefer provider-reported output counts, with the local counter as fallback                                               |
+| `countStrategy`      | `estimate`, `direct`           | `estimate`  | Local token counting strategy used when provider counts are unavailable                                                  |
 | `endTpsBehavior`     | `average`, `last`              | `average`   | What to show after streaming ends                                                                                        |
 | `icon`               | string                         | `"⚡"`      | Icon shown before the prefix label in the status bar                                                                     |
 | `prefix`             | string                         | `"TPS"`     | Prefix label shown before the measurement                                                                                |
@@ -155,8 +156,8 @@ A small interactive menu is available when running `/tps` in the editor, where y
 - **Status icon** — choose the icon shown before the prefix label (`⚡`, `🔥`, `💨`, `🚀`, or none)
 - **Status prefix** — customize the label before the measurement (`"TPS"`, `"Speed"`, or none)
 - **Status update interval** — throttle status bar updates (see [Status Update Interval](#status-update-interval))
-- **Use provider tokens** — use provider-reported counts instead of the extension's counter
-- **Count strategy** — how the extension counts tokens (`estimate` or `direct`)
+- **Use provider tokens** — prefer provider-reported counts and use the local counter until they are available
+- **Count strategy** — how the extension counts tokens when provider counts are unavailable (`estimate` or `direct`)
 - **Sliding window** — time window for TPS calculation (see [Sliding Window](#sliding-window))
 - **End-of-stream TPS** — what to show after streaming ends (`average` or `last`)
 - **Format duration** — show elapsed time in human-readable units (see [Duration Formatting](#duration-formatting))
@@ -201,31 +202,31 @@ For example, if your server streams at ~1 tok/s, a 10-second window gives ~10 to
 
 ### Provider Token Counts
 
-By default, this extension uses its own token counter — the same engine behind `countStrategy`. As an alternative, you can opt in to using the provider's own reported counts instead:
+For live streaming, this extension prefers the provider's reported output-token counts. Until the first count arrives, and when a provider does not report counts, it uses the local counter controlled by `countStrategy`:
 
-| Value             | Behavior                                                                                    |
-| ----------------- | ------------------------------------------------------------------------------------------- |
-| `false` (default) | Use this extension's own counter (controlled by `countStrategy`)                            |
-| `true`            | Use the provider's reported counts instead; fall back to `countStrategy` when not available |
+| Value             | Behavior                                                                                         |
+| ----------------- | ------------------------------------------------------------------------------------------------ |
+| `true` (default)  | Use provider-reported output counts when available; use the local counter as fallback             |
+| `false`           | Use the local counter for live streaming (controlled by `countStrategy`)                         |
 
-The extension's own counter is the default and always available. Enable `useProviderTokens: true` when your provider reports accurate token counts and you'd prefer to use them instead.
+Final assistant usage is used to reconcile the run total when it is available. Missing or zero usage does not erase fallback counts from other responses.
 
 ### Count Strategy
 
-When `useProviderTokens` is `false` (default) or when the provider doesn't report counts, the `countStrategy` determines how the extension's own counter works:
+When provider counts are unavailable, or when live provider counting is disabled, `countStrategy` determines how the local counter works:
 
 | Strategy           | Behavior                            |
 | ------------------ | ----------------------------------- |
-| `direct` (default) | Counts each delta as 1 token        |
-| `estimate`         | Approximates tokens from delta text |
+| `estimate` (default) | Approximates tokens from delta text |
+| `direct`           | Counts each delta as 1 token        |
 
-The `direct` strategy is fast and preserves the original behavior — it counts each streaming delta as 1 token, including toolcall deltas. Use `estimate` when your server streams in small chunks — it approximates the real token count from the delta text, giving a more meaningful TPS reading.
+The `direct` strategy is fast and preserves the original behavior — it counts each streaming delta as 1 token, including tool-call deltas. Use `estimate` when your server streams in small chunks; it approximates the real token count from the delta text, giving a more meaningful TPS reading. Neither local strategy is an exact tokenizer.
 
 > **Note:** All assistant tool-call deltas are counted — the model generates every tool's arguments during decoding, so they all consume output tokens. Tool execution time is excluded via the timer-pause mechanism.
 
 ### Timer Pausing
 
-The extension automatically pauses the TPS timer when a tool call ends, regardless of tool type. This prevents tool execution time from skewing the TPS calculation. The timer resumes when the next token delta arrives.
+The extension automatically pauses the decode timer when a tool call ends and when an assistant response ends. This excludes tool execution and inter-response gaps from the TPS calculation. The timer resumes when the next token delta arrives.
 
 ### End-of-Stream TPS Behavior
 
@@ -280,7 +281,7 @@ An unrecognized value (neither hex nor a theme color name) is reported as a warn
 
 ### Display Color Customization
 
-When using a display mode different than `tps`, the suffix parts (count, elapsed time, and TTFT) can be colorized independently via the `/tps` interactive menu by selecting **Display colors**. Each part opens a color input where you can enter a custom `#RRGGBB` hex value or a theme color name. By default, these parts remain uncolored (opt-in feature).
+When using a display mode different than `tps`, the suffix parts (count, elapsed time, and TTFT) can be colorized independently via the `/tps` interactive menu by selecting **Display colors**. Each part opens a color input where you can enter a custom `#RRGGBB` hex value or a theme color name. By default, these parts remain uncolored (opt-in feature). The prefill value in `full` mode is not independently colorized.
 
 Alternatively, you can set display colors directly in `~/.pi/agent/settings.json`:
 
@@ -299,7 +300,7 @@ Alternatively, you can set display colors directly in `~/.pi/agent/settings.json
 When set, the status bar suffix renders like:
 
 ```
-⚡ TPS: 25.0 tok/s (150 tok in 6.0s · TTFT: 450 ms)
+⚡ TPS: 25.0 tok/s (150 tok in 6.0s · TTFT: 450 ms · Prefill (est.): 125.0 tok/s)
 ```
 
 where "150 tok" is green, "6.0s" is orange, and "450 ms" is cyan.
@@ -386,14 +387,17 @@ When `formatDuration` is enabled, elapsed time in the stats display is formatted
 
 ## Display Modes
 
-| Mode    | Description                                                                 |
-| ------- | --------------------------------------------------------------------------- |
-| `tps`   | `⚡ TPS: 25.0 tok/s` — TPS with color-coded speed tier                      |
-| `ttft`  | `⚡ TPS: 25.0 tok/s (TTFT: 450 ms)` — TPS + time-to-first-token             |
-| `stats` | `⚡ TPS: 25.0 tok/s (150 tok in 6.0s)` — TPS + token count and elapsed time |
-| `full`  | `⚡ TPS: 25.0 tok/s (150 tok in 6.0s · TTFT: 450 ms)` — everything          |
+| Mode     | Description                                                                 |
+| -------- | --------------------------------------------------------------------------- |
+| `tps`    | `⚡ TPS: 25.0 tok/s` — decode TPS with color-coded speed tier                |
+| `ttft`   | `⚡ TPS: 25.0 tok/s (TTFT: 450 ms)` — decode TPS + time-to-first-token       |
+| `stats`  | `⚡ TPS: 25.0 tok/s (150 tok in 6.0s)` — decode TPS + token count and time   |
+| `full`   | `⚡ TPS: 25.0 tok/s (150 tok in 6.0s · TTFT: 450 ms · Prefill (est.): 125.0 tok/s)` — all metrics |
+| `prefill` | `⚡ Prefill (est.): 125.0 tok/s` — estimated prompt tokens per second         |
 
 > **Note:** Set `icon: ""` to hide the icon prefix, rendering just `TPS: 25.0 tok/s`.
+
+Prefill speed is an estimate, not a provider-reported server metric. It uses `(input + cacheRead + cacheWrite) / request-to-first-content time`. Network latency, queuing, and the first generated content are included in that time. The display shows `--` when timing or prompt usage is unavailable.
 
 ### Example: Minimal status bar
 
@@ -432,13 +436,14 @@ The settings menu is described in detail in [Interactive Menu](#interactive-menu
 ## How It Works
 
 1. **Session Start** — Renders the initial status bar entry showing the configured icon and prefix label (default: `⚡ TPS: --`)
-2. **Message Start** — When a user message starts, TTFT measurement begins
-3. **First Token & Streaming Start** — The moment the first content block starts (`text_start`, `thinking_start`, or `toolcall_start`), the TTFT is recorded and the streaming engine starts tracking
-4. **Token Update** — Each text, thinking, and tool-call delta is recorded. If `useProviderTokens` is `true` and the provider reports token counts, those are used directly; otherwise the extension's own counter (controlled by `countStrategy`) is used
-5. **Sliding Window** — TPS is calculated using a configurable time window of token timestamps. If all events in the window share the same timestamp (a flush after a stall), the span extends backward to include the gap. When streaming ends, behavior depends on `endTpsBehavior`:
+2. **Message Start** — When a user message starts, TTFT measurement begins. Each provider request also starts the prefill timer; the user-message fallback covers hosts without the request hook.
+3. **First Content & Streaming Start** — At `text_start`, `thinking_start`, or `toolcall_start`, TTFT and prefill timing stop and decode tracking starts.
+4. **Token Update** — Each text, thinking, and tool-call delta is recorded. Provider output counts are preferred when enabled and available; otherwise the local counter (controlled by `countStrategy`) is used.
+5. **Response End** — Final assistant usage reconciles the prefill estimate and decode total when available. The decode timer pauses between responses and during tool execution.
+6. **Sliding Window** — Decode TPS is calculated using a configurable time window of token timestamps. If all events in the window share the same timestamp (a flush after a stall), the span extends backward to include the gap. When streaming ends, behavior depends on `endTpsBehavior`:
    - `average` (default): returns the overall average TPS for consistency with stats.
    - `last`: returns the last sliding window measurement.
-6. **Agent End** — The authoritative token count (if available) is used to snap the total, ensuring the final average is exact. Streaming is stopped.
+7. **Agent End** — Streaming stops. Only assistant output usage contributes to the final decode total; tool-result usage is excluded. Incomplete usage does not replace fallback counts.
 
 ## Dependencies
 

@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { PromptUsage } from "./engine.js";
 
 /**
  * Registry of message event handlers for the token-speed engine.
@@ -41,7 +42,7 @@ export interface MessageUpdatePayload {
     delta?: string;
     partial?: {
       content?: ToolCall[];
-      usage?: { output?: number };
+      usage?: PromptUsage;
     };
     contentIndex?: number;
   };
