@@ -24,9 +24,11 @@ describe("SlidingWindow", () => {
   it("calculates tps over the window span", () => {
     const t0 = Date.now();
     w.record(100, t0);
-    const now = t0 + 500;
-    const span = Math.max(now - w["events"][0].time, MIN_SLIDING_WINDOW);
-    expect(w.getTps(now)).toBeCloseTo((1000 * 100) / span, 5);
+    w.record(100, t0 + 500);
+    // Distinct timestamps: the rate is measured from the first in-window
+    // event to now. (A lone event spreads over the full window instead —
+    // see "reads a lone burst over the full window".)
+    expect(w.getTps(t0 + 500)).toBeCloseTo((1000 * 200) / 500, 5);
   });
 
   it("only counts tokens inside the window", () => {
@@ -52,10 +54,11 @@ describe("SlidingWindow", () => {
   it("uses MIN_SLIDING_WINDOW as floor for very short spans", () => {
     const t0 = Date.now();
     w.record(1000, t0);
-    // Query at (nearly) the same instant: span would be ~0
-    const now = t0;
-    const expected = (1000 * 1000) / MIN_SLIDING_WINDOW;
-    expect(w.getTps(now)).toBe(expected);
+    w.record(5, t0 + 1);
+    // Two distinct timestamps, so the lone-burst clamp does not apply:
+    // the span is ~1 ms and clamps to the floor.
+    const expected = (1000 * 1005) / MIN_SLIDING_WINDOW;
+    expect(w.getTps(t0 + 1)).toBe(expected);
   });
 
   it("returns 0 when window contains only zero-token events", () => {
@@ -80,13 +83,14 @@ describe("SlidingWindow", () => {
     expect(w.getTps(now)).toBeCloseTo((1000 * 210) / span, 5);
   });
 
-  it("does not extend span when the burst is the only event", () => {
+  it("reads a lone burst over the full window, never over the floor", () => {
     w = new SlidingWindow(10_000);
     const t0 = Date.now();
     w.record(100, t0);
-    const now = t0;
-    // windowStartIndex is 0, so no previous event to extend to
-    expect(w.getTps(now)).toBe((1000 * 100) / MIN_SLIDING_WINDOW);
+    // windowStartIndex is 0: no previous event to extend the span to.
+    // A burst into a fresh window reads as spread over windowMs, so a
+    // 100-token flush never reads as 1000 tok/s.
+    expect(w.getTps(t0)).toBe((1000 * 100) / 10_000);
   });
 
   it("reset clears all events", () => {

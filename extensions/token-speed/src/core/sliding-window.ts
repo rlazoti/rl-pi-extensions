@@ -80,8 +80,15 @@ export class SlidingWindow {
 
     // If all events are from the same timestamp and there's a previous
     // event, extend the span to include the gap before the burst.
-    if (allSameTimestamp && this.windowStartIndex > 0) {
-      spanStart = this.events[this.windowStartIndex - 1].time;
+    if (allSameTimestamp) {
+      if (this.windowStartIndex > 0) {
+        spanStart = this.events[this.windowStartIndex - 1].time;
+      } else {
+        // A burst into a window with no older event: nothing exists to
+        // extend the span to. Read it as spread over the full window,
+        // never over the millisecond it landed in.
+        spanStart = Math.min(spanStart, now - this.windowMs);
+      }
     }
 
     const span = Math.max(now - spanStart, MIN_SLIDING_WINDOW);

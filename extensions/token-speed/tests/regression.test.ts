@@ -309,4 +309,46 @@ describe("token-speed regressions", () => {
     expect(engine.prefillTokens).toBe(250);
     expect(engine.prefillTps).toBe(125);
   });
+
+  it("does not spike live TPS when a late usage report snaps a long response", () => {
+    // Providers that report usage only in the final chunk deliver the whole
+    // response's output in one report. The snap is retroactive: it changes
+    // the total, not the rate. It must not enter the window as one burst.
+    const engine = makeEngine({
+      useProviderTokens: true,
+      countStrategy: "estimate",
+    });
+    engine.startMessage();
+    for (let i = 0; i < 300; i++) {
+      engine.tick(100);
+      engine.recordDelta("some thinking text here");
+    }
+    const before = engine.tps;
+    expect(before).toBeGreaterThan(0);
+
+    engine.tick(100);
+    engine.recordDelta("done", 2700, { input: 5000, output: 2700 });
+
+    expect(engine.tokenCount).toBe(2700);
+    expect(engine.tps).toBeLessThanOrEqual(before * 2);
+  });
+
+  it("does not fabricate a TPS burst on the first report of a post-tool response", () => {
+    const engine = makeEngine({
+      useProviderTokens: true,
+      countStrategy: "direct",
+    });
+    engine.recordDelta("a", 3);
+    engine.finishMessage(3);
+    engine.tick(8000); // tool execution + request wait
+    engine.startMessage();
+    engine.tick(50);
+    // The whole second response's count arrives in the first report.
+    engine.recordDelta("x", 120);
+
+    expect(engine.tokenCount).toBe(123);
+    // Never the cumulative count scaled to the window floor (120 tokens
+    // over a 100 ms span read as 1200 tok/s for a 120-token response).
+    expect(engine.tps).toBeLessThanOrEqual(120);
+  });
 });

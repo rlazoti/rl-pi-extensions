@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **token-speed:** Prefill display is disabled; `full` mode now shows decode stats and TTFT only.
 - **token-speed:** Decode accounting now excludes tool-result output and inter-response pauses, and preserves fallback counts when provider usage is missing or zero.
+- **token-speed:** Live TPS no longer spikes to about ten times the real rate when a provider reports a response's whole output count in one late usage report. The snap updates the total only, and a burst into a fresh rate window is read over the full window instead of the 100 ms floor.
 - **todos:** Default task data and settings now live under `~/.pi/todos/rl-pi`, namespaced by project, with `todos` filenames. New sessions no longer write `.pi/tasks` state into project repositories; old project-local files are not migrated or read.
 
 ## [1.16.0] - 2026-12-20

@@ -140,16 +140,17 @@ export class TokenSpeedEngine {
 
       if (firstProviderReport) {
         // Replace this response's fallback estimate with the authoritative
-        // provider count. The sliding window must not retain the old estimate.
+        // provider count. The correction is retroactive knowledge, not a
+        // new burst of decoding: it updates the total only. Recording it
+        // into the window (or resetting it here) would show a long response
+        // as thousands of tok/s over the window floor.
         this._tokenCount = Math.max(
           0,
           this._tokenCount + usageOutput - this._messageTokenCount,
         );
         this._messageTokenCount = usageOutput;
-        this._slidingWindow.reset();
         this._providerTokensActive = true;
         this._countedUsageOutput = usageOutput;
-        this.recordWindow(usageOutput);
       } else {
         this._tokenCount += providerDelta;
         this._messageTokenCount += providerDelta;
