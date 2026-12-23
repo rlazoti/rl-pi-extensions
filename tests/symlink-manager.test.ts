@@ -115,12 +115,12 @@ function makeExt(srcDir: string, name: string): string {
 
 // --- Registry & path derivation ---
 
-test("getAvailableExtensions returns the 18 managed extensions under the given root", () => {
+test("getAvailableExtensions returns the 19 managed extensions under the given root", () => {
 	const exts = getAvailableExtensions("/fake/path");
-	assert.equal(exts.length, 18);
+	assert.equal(exts.length, 19);
 	assert.deepEqual(
 		exts.map((e) => e.name),
-		["tmux-feedback", "rex-feedback", "session-banner", "session-attention", "snippets", "emacs-feedback", "memory", "co-authored-by-ai", "scan-guard", "settle-guard", "context-viewer", "todos", "ask", "command-watchdog", "catchup", "open-worktree", "powerline-footer", "token-speed"],
+		["tmux-feedback", "rex-feedback", "session-banner", "session-attention", "snippets", "emacs-feedback", "memory", "co-authored-by-ai", "scan-guard", "settle-guard", "context-viewer", "todos", "ask", "command-watchdog", "catchup", "open-worktree", "powerline-footer", "token-speed", "coordinator"],
 	);
 	assert.equal(exts[0].description, "Inline feedback for tmux scrollback selection");
 	// The picker row for the pair must name the host it owns: the two components

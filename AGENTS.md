@@ -123,6 +123,18 @@ extensions/
 │   ├── worktrees.ts                # git worktree list parser, guess choice, refuse rule (injected git runner)
 │   ├── config.ts launch.ts         # open-worktree.json; pure launch plan (takeover/tmux/background)
 │   └── README.md                   # Modes, config fields, limits
+├── coordinator/
+│   ├── index.ts                    # Entry point (re-exports implementation)
+│   ├── implementation.ts           # /coord commands, child_* tools, role binding + fork guard, slot promotion, remote-write guard
+│   ├── types.ts config.ts          # Project/child/mail types; ~/.pi/agent/coordinator.json + ~/.pi/coordinator/<project>/
+│   ├── store.ts                    # Locked project.json, mail/<role>/ queue, log.jsonl, corruption preservation, slot scheduling
+│   ├── delivery.ts                 # Idle/editor/prompt safety gate + session-entry idempotency
+│   ├── policy.ts                   # Pure bounded-autonomy send policy (3 rounds, finding dedupe, handoff SHA & quote check, total cap)
+│   ├── guard.ts                    # Remote-write bash classifier reusing shell-command.ts
+│   ├── launcher.ts                 # Single-file tmux + git worktree launcher (env -u hygiene, base SHA check)
+│   ├── panel.ts                    # Framed two-tab /coord TUI popup (Children + Settings) using ../panel.ts
+│   ├── skills/project-coordinator/ # Bundled skill + templates registered via resources_discover
+│   └── README.md                   # Commands, tools, settings, safety limits
 └── rl-extensions/
     ├── index.ts                    # TUI extension manager
     └── picker.ts                   # Picker overlay (layout via panel.ts)

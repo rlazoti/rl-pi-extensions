@@ -1,0 +1,303 @@
+import { randomBytes } from "node:crypto";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { DEFAULT_GUARDED_COMMANDS } from "./guard.js";
+import type { CoordinatorConfig, LaunchMode } from "./types.js";
+
+export { DEFAULT_GUARDED_COMMANDS };
+
+export const CONFIG_FILE = "coordinator.json";
+
+export const DEFAULT_MAX_RUNNING_CHILDREN = 3;
+export const DEFAULT_CORRECTION_ROUNDS = 3;
+export const DEFAULT_MAX_AUTOMATIC_MESSAGES = 10;
+export const DEFAULT_LAUNCH_MODE: LaunchMode = "split";
+
+export const MAX_ALLOWED_RUNNING_CHILDREN = 20;
+export const MAX_ALLOWED_ROUNDS = 20;
+export const MAX_ALLOWED_AUTO_MESSAGES = 50;
+
+export interface LoadedConfig {
+	config: CoordinatorConfig;
+	warnings: string[];
+}
+
+export function defaultBaseDir(home = homedir()): string {
+	return join(home, ".pi", "coordinator");
+}
+
+export function defaultConfig(home = homedir()): CoordinatorConfig {
+	return {
+		maxRunningChildren: DEFAULT_MAX_RUNNING_CHILDREN,
+		correctionRounds: DEFAULT_CORRECTION_ROUNDS,
+		maxAutomaticMessages: DEFAULT_MAX_AUTOMATIC_MESSAGES,
+		launchMode: DEFAULT_LAUNCH_MODE,
+		baseDir: defaultBaseDir(home),
+		guardedCommands: [...DEFAULT_GUARDED_COMMANDS],
+	};
+}
+
+export function configPath(agentDir: string): string {
+	return join(agentDir, CONFIG_FILE);
+}
+
+function expandHome(raw: string, home: string): string {
+	if (raw === "~") return home;
+	if (raw.startsWith("~/")) return join(home, raw.slice(2));
+	return raw;
+}
+
+function parsePositiveInt(
+	raw: unknown,
+	field: string,
+	fallback: number,
+	max: number,
+	warnings: string[],
+): number {
+	if (raw === undefined) return fallback;
+	if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > max) {
+		warnings.push(`${field} must be an integer between 1 and ${max}; using default ${fallback}`);
+		return fallback;
+	}
+	return raw;
+}
+
+export function parseConfig(
+	raw: unknown,
+	options: { home?: string; envBaseDir?: string } = {},
+): LoadedConfig {
+	const home = options.home ?? homedir();
+	const defaults = defaultConfig(home);
+	const warnings: string[] = [];
+
+	let maxRunningChildren = defaults.maxRunningChildren;
+	let correctionRounds = defaults.correctionRounds;
+	let maxAutomaticMessages = defaults.maxAutomaticMessages;
+	let launchMode: LaunchMode = defaults.launchMode;
+	let baseDir = defaults.baseDir;
+	let guardedCommands: string[] = [...defaults.guardedCommands];
+
+	if (raw !== undefined && raw !== null) {
+		if (typeof raw !== "object" || Array.isArray(raw)) {
+			warnings.push("coordinator.json must be a JSON object; using defaults");
+		} else {
+			const obj = raw as Record<string, unknown>;
+			maxRunningChildren = parsePositiveInt(
+				obj.maxRunningChildren,
+				"maxRunningChildren",
+				defaults.maxRunningChildren,
+				MAX_ALLOWED_RUNNING_CHILDREN,
+				warnings,
+			);
+			correctionRounds = parsePositiveInt(
+				obj.correctionRounds,
+				"correctionRounds",
+				defaults.correctionRounds,
+				MAX_ALLOWED_ROUNDS,
+				warnings,
+			);
+			maxAutomaticMessages = parsePositiveInt(
+				obj.maxAutomaticMessages,
+				"maxAutomaticMessages",
+				defaults.maxAutomaticMessages,
+				MAX_ALLOWED_AUTO_MESSAGES,
+				warnings,
+			);
+			if (obj.launchMode !== undefined) {
+				if (obj.launchMode === "split" || obj.launchMode === "window") {
+					launchMode = obj.launchMode;
+				} else {
+					warnings.push(`launchMode must be "split" or "window"; using default "${defaults.launchMode}"`);
+				}
+			}
+			if (obj.baseDir !== undefined) {
+				if (typeof obj.baseDir === "string" && obj.baseDir.trim().length > 0) {
+					const expanded = expandHome(obj.baseDir.trim(), home);
+					if (isAbsolute(expanded)) {
+						baseDir = resolve(expanded);
+					} else {
+						warnings.push(`baseDir must be an absolute path; using default ${defaults.baseDir}`);
+					}
+				} else {
+					warnings.push(`baseDir must be a non-empty string; using default ${defaults.baseDir}`);
+				}
+			}
+			if (obj.guardedCommands !== undefined) {
+				if (Array.isArray(obj.guardedCommands)) {
+					const seen = new Set<string>();
+					const valid: string[] = [];
+					for (const item of obj.guardedCommands) {
+						if (typeof item === "string" && item.trim().length > 0) {
+							const normalized = item.trim().replace(/\s+/g, " ");
+							if (!seen.has(normalized)) {
+								seen.add(normalized);
+								valid.push(normalized);
+							}
+						} else {
+							warnings.push("guardedCommands entries must be non-empty strings; skipping invalid entry");
+						}
+					}
+					guardedCommands = valid;
+				} else {
+					warnings.push("guardedCommands must be an array of strings; using default list");
+				}
+			} else if (obj.extraRemoteWriteCommands !== undefined) {
+				// Backward compatibility: merge legacy extraRemoteWriteCommands onto defaults.
+				if (Array.isArray(obj.extraRemoteWriteCommands)) {
+					const seen = new Set<string>(DEFAULT_GUARDED_COMMANDS);
+					const merged = [...DEFAULT_GUARDED_COMMANDS];
+					for (const item of obj.extraRemoteWriteCommands) {
+						if (typeof item === "string" && item.trim().length > 0) {
+							const normalized = item.trim().replace(/\s+/g, " ");
+							if (!seen.has(normalized)) {
+								seen.add(normalized);
+								merged.push(normalized);
+							}
+						} else {
+							warnings.push("extraRemoteWriteCommands entries must be non-empty strings; skipping invalid entry");
+						}
+					}
+					guardedCommands = merged;
+				} else {
+					warnings.push("extraRemoteWriteCommands must be an array of strings; using default list");
+				}
+			}
+		}
+	}
+
+	const envDir = options.envBaseDir?.trim();
+	if (envDir) {
+		const expanded = expandHome(envDir, home);
+		if (isAbsolute(expanded)) {
+			baseDir = resolve(expanded);
+		} else {
+			warnings.push(`PI_COORDINATOR_DIR must be an absolute path; ignoring "${envDir}"`);
+		}
+	}
+
+	return {
+		config: {
+			maxRunningChildren,
+			correctionRounds,
+			maxAutomaticMessages,
+			launchMode,
+			baseDir,
+			guardedCommands,
+		},
+		warnings,
+	};
+}
+
+export function loadConfig(
+	filePath: string,
+	options: {
+		home?: string;
+		envBaseDir?: string;
+		read?: (path: string) => string;
+	} = {},
+): LoadedConfig {
+	const read = options.read ?? ((p: string) => readFileSync(p, "utf8"));
+	let text: string;
+	try {
+		text = read(filePath);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "ENOENT") {
+			return parseConfig(undefined, options);
+		}
+		const fallback = parseConfig(undefined, options);
+		fallback.warnings.push(`Could not read ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
+		return fallback;
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (error) {
+		const fallback = parseConfig(undefined, options);
+		fallback.warnings.push(
+			`Invalid JSON in ${filePath}: ${error instanceof Error ? error.message : String(error)}; using defaults`,
+		);
+		return fallback;
+	}
+
+	return parseConfig(parsed, options);
+}
+
+/**
+ * Atomically persist coordinator settings to disk (temp file + fsync + rename).
+ */
+export function saveConfig(filePath: string, config: CoordinatorConfig): void {
+	const payload = {
+		maxRunningChildren: config.maxRunningChildren,
+		correctionRounds: config.correctionRounds,
+		maxAutomaticMessages: config.maxAutomaticMessages,
+		launchMode: config.launchMode,
+		baseDir: config.baseDir,
+		guardedCommands: config.guardedCommands,
+	};
+	mkdirSync(dirname(filePath), { recursive: true });
+	const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+	const fd = openSync(tmpPath, "wx");
+	try {
+		writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+	renameSync(tmpPath, filePath);
+}
+
+const VALID_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export function validateProjectName(raw: string): { ok: true; name: string } | { ok: false; error: string } {
+	const name = raw.trim().toLowerCase();
+	if (!name) {
+		return { ok: false, error: "Project name is required." };
+	}
+	if (name === "." || name === ".." || name.includes("/") || name.includes("\\") || name.includes("..")) {
+		return { ok: false, error: `Invalid project name "${raw}": path separators and ".." are not allowed.` };
+	}
+	if (!VALID_SLUG_RE.test(name)) {
+		return {
+			ok: false,
+			error: `Invalid project name "${raw}": use 1 to 64 lowercase letters, digits, ".", "_" or "-".`,
+		};
+	}
+	return { ok: true, name };
+}
+
+export function validateChildName(raw: string): { ok: true; name: string } | { ok: false; error: string } {
+	const name = raw.trim().toLowerCase();
+	if (!name) {
+		return { ok: false, error: "Child name is required." };
+	}
+	if (name === "coordinator") {
+		return { ok: false, error: 'Child name "coordinator" is reserved.' };
+	}
+	if (name === "." || name === ".." || name.includes("/") || name.includes("\\") || name.includes("..")) {
+		return { ok: false, error: `Invalid child name "${raw}": path separators and ".." are not allowed.` };
+	}
+	if (!VALID_SLUG_RE.test(name)) {
+		return {
+			ok: false,
+			error: `Invalid child name "${raw}": use 1 to 64 lowercase letters, digits, ".", "_" or "-".`,
+		};
+	}
+	return { ok: true, name };
+}
+
+export function resolveProjectDir(
+	projectName: string,
+	baseDir: string,
+): { ok: true; name: string; projectDir: string } | { ok: false; error: string } {
+	const checked = validateProjectName(projectName);
+	if (!checked.ok) return checked;
+	const projectDir = resolve(baseDir, checked.name);
+	const resolvedBase = resolve(baseDir);
+	if (!projectDir.startsWith(`${resolvedBase}/`)) {
+		return { ok: false, error: `Project path escapes base directory: ${projectDir}` };
+	}
+	return { ok: true, name: checked.name, projectDir };
+}

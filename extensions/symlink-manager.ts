@@ -218,6 +218,12 @@ export function getAvailableExtensions(monorepoRoot: string): ExtensionDescripto
 			description: "Real-time tokens-per-second, time-to-first-token and streaming statistics in the status bar",
 			path: join(monorepoRoot, "extensions", "token-speed"),
 		},
+		{
+			name: "coordinator",
+			label: "coordinator",
+			description: "Project coordinator and child session mailbox in tmux with running limits and remote-write guard",
+			path: join(monorepoRoot, "extensions", "coordinator"),
+		},
 	];
 }
 
