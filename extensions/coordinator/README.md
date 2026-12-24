@@ -124,3 +124,5 @@ offline apart from unprobed use the probe result directly.
 ## Bundled skill
 
 This extension bundles the `project-coordinator` skill and its templates under `skills/project-coordinator/` and registers them through Pi's `resources_discover` hook. Installing `rl-pi-extensions` and enabling `coordinator` brings the skill on every machine; disabling `coordinator` unloads it.
+
+The stall-threshold evidence lives in [docs/cadence-measurement.md](docs/cadence-measurement.md): measured child activity gaps behind the derived `stallAfterMs` default, reproducible with `scripts/measure-cadence.mjs`.
