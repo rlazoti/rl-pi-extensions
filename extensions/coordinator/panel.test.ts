@@ -83,6 +83,7 @@ function makeSnapshot(overrides: Partial<CoordinatorPanelSnapshot> = {}): Coordi
 			launchMode: "split",
 			terminal: "auto",
 			rexBinary: "",
+			confirmChildStarts: true,
 			baseDir: "/Users/alice/.pi/coordinator",
 			guardedCommands: ["git push"],
 		},

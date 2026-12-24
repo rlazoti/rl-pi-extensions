@@ -498,9 +498,10 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			const queued = state ? countQueuedChildren(state) : 0;
 			const { config } = readCurrentConfig();
 			const queueTag = queued > 0 ? ` q:${queued}` : "";
+			const autoTag = config.confirmChildStarts ? "" : " auto";
 			ctx.ui.setStatus(
 				"coordinator",
-				`coord:${activeRole.projectName} ${running}/${config.maxRunningChildren}${queueTag}${pausedTag}${mailTag}`,
+				`coord:${activeRole.projectName} ${running}/${config.maxRunningChildren}${autoTag}${queueTag}${pausedTag}${mailTag}`,
 			);
 		} else {
 			ctx.ui.setStatus(
@@ -1300,7 +1301,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			}
 			notifySafe(
 				ctx,
-				`Settings (${configPath(getAgentDir())}): launchMode=${config.launchMode}, maxRunningChildren=${config.maxRunningChildren}, correctionRounds=${config.correctionRounds}, maxAutomaticMessages=${config.maxAutomaticMessages}, baseDir=${config.baseDir}`,
+				`Settings (${configPath(getAgentDir())}): launchMode=${config.launchMode}, maxRunningChildren=${config.maxRunningChildren}, correctionRounds=${config.correctionRounds}, maxAutomaticMessages=${config.maxAutomaticMessages}, baseDir=${config.baseDir}, confirmChildStarts=${config.confirmChildStarts}`,
 				"info",
 			);
 			return;
@@ -1994,51 +1995,59 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				const startNowCount = Math.min(validated.length, freeSlots);
 				const queueCount = validated.length - startNowCount;
 
-				let dialogTitle: string;
-				let dialogBody: string;
-				if (validated.length === 1) {
-					const v = validated[0]!;
-					const willQueue = startNowCount === 0;
-					dialogTitle = `Start child "${v.childName}"?`;
-					dialogBody = [
-						`Child: ${v.childName}`,
-						`Handoff: ${v.handoffPath}`,
-						`Worktree: ${v.worktreePath}${v.createFromRepo && !existsSync(v.worktreePath) ? ` (create from ${v.createFromRepo})` : ""}`,
-						`Base SHA: ${v.baseSha}`,
-						`Mode: ${v.readOnly ? "read-only" : "editing"} | Level: ${v.level} | Max rounds: ${v.maxRounds}`,
-						v.model ? `Model: ${v.model}${v.thinking ? ` (${v.thinking})` : ""}` : null,
-						`Slots: ${runningCount}/${config.maxRunningChildren} running, ${queuedCount} queued${willQueue ? " (will queue until a slot frees)" : " (starts now)"}`,
-					]
-						.filter(Boolean)
-						.join("\n");
-				} else {
-					dialogTitle = `Start ${validated.length} children (${startNowCount} start now, ${queueCount} queued)?`;
-					const lines = [
-						`Slots: ${runningCount}/${config.maxRunningChildren} running, ${queuedCount} queued`,
-						"",
-						...validated.map(
-							(v) =>
-								`- ${v.childName} | ${v.readOnly ? "read-only" : "editing"} | ${v.level} (${v.maxRounds} rounds) | base ${v.baseSha.slice(0, 8)} | ${v.worktreePath}`,
-						),
-					];
-					dialogBody = lines.join("\n");
-				}
-
-				const approved = await ctx.ui.confirm(dialogTitle, dialogBody);
-				if (!approved) {
-					for (const v of validated) {
-						appendLog(activeRole.projectDir, {
-							event: "child_start_declined",
-							actor: "user",
-							child: v.childName,
-						});
+				// `confirmChildStarts: false` (auto mode) skips the approval dialog for both
+				// the single and the batch form. The launch stays loud instead: the
+				// child_approved log below carries actor "coordinator-auto" with
+				// details.autoConfirmed, and one notify names each child after promotion.
+				// The !ctx.hasUI refusal above still fires — auto is not headless.
+				const autoConfirm = !config.confirmChildStarts;
+				if (config.confirmChildStarts) {
+					let dialogTitle: string;
+					let dialogBody: string;
+					if (validated.length === 1) {
+						const v = validated[0]!;
+						const willQueue = startNowCount === 0;
+						dialogTitle = `Start child "${v.childName}"?`;
+						dialogBody = [
+							`Child: ${v.childName}`,
+							`Handoff: ${v.handoffPath}`,
+							`Worktree: ${v.worktreePath}${v.createFromRepo && !existsSync(v.worktreePath) ? ` (create from ${v.createFromRepo})` : ""}`,
+							`Base SHA: ${v.baseSha}`,
+							`Mode: ${v.readOnly ? "read-only" : "editing"} | Level: ${v.level} | Max rounds: ${v.maxRounds}`,
+							v.model ? `Model: ${v.model}${v.thinking ? ` (${v.thinking})` : ""}` : null,
+							`Slots: ${runningCount}/${config.maxRunningChildren} running, ${queuedCount} queued${willQueue ? " (will queue until a slot frees)" : " (starts now)"}`,
+						]
+							.filter(Boolean)
+							.join("\n");
+					} else {
+						dialogTitle = `Start ${validated.length} children (${startNowCount} start now, ${queueCount} queued)?`;
+						const lines = [
+							`Slots: ${runningCount}/${config.maxRunningChildren} running, ${queuedCount} queued`,
+							"",
+							...validated.map(
+								(v) =>
+									`- ${v.childName} | ${v.readOnly ? "read-only" : "editing"} | ${v.level} (${v.maxRounds} rounds) | base ${v.baseSha.slice(0, 8)} | ${v.worktreePath}`,
+							),
+						];
+						dialogBody = lines.join("\n");
 					}
-					return textResult(
-						validated.length === 1
-							? `User declined starting child "${validated[0]!.childName}".`
-							: `User declined starting ${validated.length} children (${validated.map((v) => v.childName).join(", ")}).`,
-						{ declined: true },
-					);
+
+					const approved = await ctx.ui.confirm(dialogTitle, dialogBody);
+					if (!approved) {
+						for (const v of validated) {
+							appendLog(activeRole.projectDir, {
+								event: "child_start_declined",
+								actor: "user",
+								child: v.childName,
+							});
+						}
+						return textResult(
+							validated.length === 1
+								? `User declined starting child "${validated[0]!.childName}".`
+								: `User declined starting ${validated.length} children (${validated.map((v) => v.childName).join(", ")}).`,
+							{ declined: true },
+						);
+					}
 				}
 
 				const createdRecords: ChildRecord[] = [];
@@ -2087,7 +2096,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					});
 					appendLog(activeRole.projectDir, {
 						event: "child_approved",
-						actor: "user",
+						actor: autoConfirm ? "coordinator-auto" : "user",
 						child: v.childName,
 						details: {
 							worktreePath: wt.worktreePath,
@@ -2095,6 +2104,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 							handoffSha256,
 							level: v.level,
 							maxRounds: v.maxRounds,
+							...(autoConfirm ? { autoConfirmed: true } : {}),
 						},
 					});
 					createdRecords.push(record);
@@ -2108,6 +2118,20 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				const afterState = readStateSafe(activeRole.projectDir, ctx);
 				refreshStatusBar(ctx);
 				const launchTerm = getTerminalOps(config).backend === "rex" ? "rex" : "tmux";
+
+				if (autoConfirm) {
+					const autoStates = createdRecords.map((r) => {
+						const c = afterState?.children[r.name] ?? r;
+						if (launched.includes(r.name)) return `${r.name} started`;
+						if (c.status === "failed") return `${r.name} failed`;
+						return `${r.name} queued`;
+					});
+					notifySafe(
+						ctx,
+						`child_start auto-confirmed (confirmChildStarts=false): ${autoStates.join(", ")}`,
+						"info",
+					);
+				}
 
 				if (validated.length === 1 && createdRecords.length === 1) {
 					const only = createdRecords[0]!;

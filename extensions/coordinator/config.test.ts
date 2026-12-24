@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+	DEFAULT_CONFIRM_CHILD_STARTS,
 	DEFAULT_CORRECTION_ROUNDS,
 	DEFAULT_GUARDED_COMMANDS,
 	DEFAULT_LAUNCH_MODE,
@@ -30,6 +31,7 @@ test("parseConfig returns defaults when raw input is missing", () => {
 		launchMode: DEFAULT_LAUNCH_MODE,
 		terminal: DEFAULT_TERMINAL,
 		rexBinary: DEFAULT_REX_BINARY,
+		confirmChildStarts: DEFAULT_CONFIRM_CHILD_STARTS,
 		baseDir: "/Users/alice/.pi/coordinator",
 		guardedCommands: [...DEFAULT_GUARDED_COMMANDS],
 	});
@@ -57,6 +59,7 @@ test("parseConfig accepts valid overrides, supports empty guardedCommands, and m
 		launchMode: "window",
 		terminal: "rex",
 		rexBinary: "/opt/rex/bin/rex",
+		confirmChildStarts: true,
 		baseDir: "/Users/alice/custom-coord",
 		guardedCommands: ["mycli deploy", "mycli pr merge"],
 	});
@@ -135,6 +138,45 @@ test("resolveTerminal: auto prefers TMUX over REX_BLOCK and falls back to tmux",
 	assert.equal(resolveTerminal("auto", { TMUX: "", REX_BLOCK: "" }), "tmux");
 });
 
+test("parseConfig confirmChildStarts: missing or explicit booleans are honoured", () => {
+	const missing = parseConfig({}, { home: "/Users/alice" });
+	assert.deepEqual(missing.warnings, []);
+	assert.equal(missing.config.confirmChildStarts, true);
+
+	const on = parseConfig({ confirmChildStarts: true }, { home: "/Users/alice" });
+	assert.deepEqual(on.warnings, []);
+	assert.equal(on.config.confirmChildStarts, true);
+
+	const off = parseConfig({ confirmChildStarts: false }, { home: "/Users/alice" });
+	assert.deepEqual(off.warnings, []);
+	assert.equal(off.config.confirmChildStarts, false);
+});
+
+test("parseConfig confirmChildStarts rejects non-booleans with a named warning and keeps true", () => {
+	for (const bad of ["false", 0, null]) {
+		const loaded = parseConfig({ confirmChildStarts: bad }, { home: "/Users/alice" });
+		assert.equal(loaded.config.confirmChildStarts, true, JSON.stringify(bad));
+		assert.deepEqual(loaded.warnings, ["confirmChildStarts must be a boolean; using default true"]);
+	}
+});
+
+test("saveConfig->loadConfig round-trips confirmChildStarts=false", () => {
+	const root = mkdtempSync(join(tmpdir(), "coord-cfg-ccs-"));
+	try {
+		const file = join(root, "coordinator.json");
+		const cfg = {
+			...parseConfig({ confirmChildStarts: false }, { home: root }).config,
+			baseDir: join(root, "projects"),
+		};
+		saveConfig(file, cfg);
+		const reloaded = loadConfig(file, { home: root });
+		assert.deepEqual(reloaded.warnings, []);
+		assert.equal(reloaded.config.confirmChildStarts, false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("PI_COORDINATOR_DIR overrides baseDir when absolute and warns when relative", () => {
 	const ok = parseConfig({ baseDir: "/Users/alice/a" }, { home: "/Users/alice", envBaseDir: "~/env-coord" });
 	assert.equal(ok.config.baseDir, "/Users/alice/env-coord");
@@ -200,6 +242,7 @@ test("saveConfig writes valid JSON atomically and round-trips empty guardedComma
 			launchMode: "window" as const,
 			terminal: "rex" as const,
 			rexBinary: "/opt/rex/bin/rex",
+			confirmChildStarts: false,
 			baseDir: join(root, "projects"),
 			guardedCommands: [],
 		};

@@ -29,6 +29,7 @@ export interface CoordinatorConfig {
 	launchMode: LaunchMode;
 	terminal: TerminalSetting;
 	rexBinary: string;
+	confirmChildStarts: boolean;
 	baseDir: string;
 	guardedCommands: string[];
 }

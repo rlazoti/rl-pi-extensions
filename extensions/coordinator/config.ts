@@ -15,6 +15,7 @@ export const DEFAULT_MAX_AUTOMATIC_MESSAGES = 10;
 export const DEFAULT_LAUNCH_MODE: LaunchMode = "split";
 export const DEFAULT_TERMINAL: TerminalSetting = "auto";
 export const DEFAULT_REX_BINARY = "";
+export const DEFAULT_CONFIRM_CHILD_STARTS = true;
 
 export const MAX_ALLOWED_RUNNING_CHILDREN = 20;
 export const MAX_ALLOWED_ROUNDS = 20;
@@ -37,6 +38,7 @@ export function defaultConfig(home = homedir()): CoordinatorConfig {
 		launchMode: DEFAULT_LAUNCH_MODE,
 		terminal: DEFAULT_TERMINAL,
 		rexBinary: DEFAULT_REX_BINARY,
+		confirmChildStarts: DEFAULT_CONFIRM_CHILD_STARTS,
 		baseDir: defaultBaseDir(home),
 		guardedCommands: [...DEFAULT_GUARDED_COMMANDS],
 	};
@@ -100,6 +102,7 @@ export function parseConfig(
 	let launchMode: LaunchMode = defaults.launchMode;
 	let terminal: TerminalSetting = defaults.terminal;
 	let rexBinary = defaults.rexBinary;
+	let confirmChildStarts = defaults.confirmChildStarts;
 	let baseDir = defaults.baseDir;
 	let guardedCommands: string[] = [...defaults.guardedCommands];
 
@@ -148,6 +151,13 @@ export function parseConfig(
 					rexBinary = obj.rexBinary.trim();
 				} else {
 					warnings.push(`rexBinary must be a string; using default "${defaults.rexBinary}"`);
+				}
+			}
+			if (obj.confirmChildStarts !== undefined) {
+				if (typeof obj.confirmChildStarts === "boolean") {
+					confirmChildStarts = obj.confirmChildStarts;
+				} else {
+					warnings.push("confirmChildStarts must be a boolean; using default true");
 				}
 			}
 			if (obj.baseDir !== undefined) {
@@ -223,6 +233,7 @@ export function parseConfig(
 			launchMode,
 			terminal,
 			rexBinary,
+			confirmChildStarts,
 			baseDir,
 			guardedCommands,
 		},
@@ -277,6 +288,7 @@ export function saveConfig(filePath: string, config: CoordinatorConfig): void {
 		launchMode: config.launchMode,
 		terminal: config.terminal,
 		rexBinary: config.rexBinary,
+		confirmChildStarts: config.confirmChildStarts,
 		baseDir: config.baseDir,
 		guardedCommands: config.guardedCommands,
 	};

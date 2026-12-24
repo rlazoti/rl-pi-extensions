@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -1623,5 +1623,289 @@ test("tmux regression pin: TMUX + auto hand the launcher exactly the base-commit
 	} finally {
 		await coord.emit("session_shutdown");
 		h.env.cleanup();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// confirmChildStarts: the auto path (flag off skips the dialog), the refusal
+// that stays, the loud half (log actor + notify), and the status tag.
+// ---------------------------------------------------------------------------
+
+function writeCoordinatorConfig(agentDir: string, cfg: Record<string, unknown>): void {
+	mkdirSync(agentDir, { recursive: true });
+	writeFileSync(join(agentDir, "coordinator.json"), JSON.stringify(cfg), "utf8");
+}
+
+function readLogEvents(
+	projectDir: string,
+): Array<{ event: string; actor: string; child?: string; details?: Record<string, unknown> }> {
+	const file = join(projectDir, ".coord", "log.jsonl");
+	if (!existsSync(file)) return [];
+	return readFileSync(file, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => JSON.parse(line) as { event: string; actor: string; child?: string; details?: Record<string, unknown> });
+}
+
+/** Recording tmux launcher ops for the auto-mode tests. */
+function setupAutoLauncher(): { opened: Array<{ windowName: string; paneId: string }>; alive: Set<string> } {
+	const opened: Array<{ windowName: string; paneId: string }> = [];
+	const alive = new Set<string>();
+	let nextPane = 1;
+	setLauncherForTesting({
+		isInsideTmux: () => true,
+		prepareWorktree: (params) => ({
+			ok: true,
+			worktreePath: params.worktreePath,
+			headSha: params.baseSha.toLowerCase(),
+			created: false,
+		}),
+		openTmuxTarget: (params) => {
+			const paneId = `%${nextPane++}`;
+			alive.add(paneId);
+			opened.push({ windowName: params.windowName, paneId });
+			return { windowId: `@${nextPane}`, paneId };
+		},
+		isTmuxPaneAlive: (paneId) => Boolean(paneId && alive.has(paneId)),
+	});
+	return { opened, alive };
+}
+
+test("confirmChildStarts=false: child_start launches with no dialog, logs coordinator-auto, notifies once by name", async () => {
+	const env = setupTempEnv();
+	writeCoordinatorConfig(env.agentDir, { confirmChildStarts: false });
+	const launcher = setupAutoLauncher();
+	const coord = createFakePi({ sessionId: "sess-auto-1", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init alpha");
+		const projDir = join(env.baseDir, "alpha");
+		coord.notifications.length = 0;
+		coord.confirmPrompts.length = 0;
+
+		const res = await coord.callTool("child_start", {
+			name: "w1",
+			handoff_path: join(env.root, "handoff.md"),
+			worktree_path: join(env.root, "wt-1"),
+			base_sha: SHA_1,
+		});
+
+		// No dialog at all, same launch as the confirmed path.
+		assert.equal(coord.confirmPrompts.length, 0);
+		assert.match(res.content[0].text, /Started child "w1"/);
+		assert.equal(res.details.launched, true);
+		const rec = readProjectState(projDir)?.children.w1;
+		assert.equal(rec?.status, "running");
+		assert.equal(rec?.tmuxPaneId, launcher.opened[0]?.paneId);
+
+		// The log names the auto actor and keeps the confirmed path's details.
+		const logs = readLogEvents(projDir);
+		const approved = logs.find((e) => e.event === "child_approved");
+		assert.equal(approved?.actor, "coordinator-auto");
+		assert.equal(approved?.child, "w1");
+		assert.equal(approved?.details?.autoConfirmed, true);
+		assert.equal(approved?.details?.level, "bounded");
+		assert.ok(logs.some((e) => e.event === "child_launched" && e.child === "w1"));
+		assert.ok(!logs.some((e) => e.event === "child_start_declined"));
+
+		// Exactly one new notify, naming the child and its started state.
+		const autoNotices = coord.notifications.filter((n) => n.message.includes("auto-confirmed"));
+		assert.equal(autoNotices.length, 1);
+		assert.match(autoNotices[0]!.message, /w1 started/);
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("confirmChildStarts=false batch: zero confirms, one notify naming every child with started/queued", async () => {
+	const env = setupTempEnv();
+	writeCoordinatorConfig(env.agentDir, { confirmChildStarts: false, maxRunningChildren: 1 });
+	const launcher = setupAutoLauncher();
+	const coord = createFakePi({ sessionId: "sess-auto-batch", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init alpha");
+		const projDir = join(env.baseDir, "alpha");
+		coord.notifications.length = 0;
+
+		const res = await coord.callTool("child_start", {
+			children: [
+				{ name: "w1", handoff_path: join(env.root, "handoff.md"), worktree_path: join(env.root, "wt-1"), base_sha: SHA_1 },
+				{ name: "w2", handoff_path: join(env.root, "handoff.md"), worktree_path: join(env.root, "wt-2"), base_sha: SHA_1 },
+			],
+		});
+
+		assert.equal(coord.confirmPrompts.length, 0);
+		assert.match(res.content[0].text, /Approved 2\/2 children \(1 started, 1 queued\)/);
+		assert.equal(launcher.opened.length, 1);
+		const st = readProjectState(projDir);
+		assert.equal(st?.children.w1?.status, "running");
+		assert.equal(st?.children.w2?.status, "queued");
+
+		const autoNotices = coord.notifications.filter((n) => n.message.includes("auto-confirmed"));
+		assert.equal(autoNotices.length, 1);
+		assert.match(autoNotices[0]!.message, /w1 started/);
+		assert.match(autoNotices[0]!.message, /w2 queued/);
+
+		const actors = readLogEvents(projDir)
+			.filter((e) => e.event === "child_approved")
+			.map((e) => e.actor);
+		assert.deepEqual(actors, ["coordinator-auto", "coordinator-auto"]);
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("confirmChildStarts=true keeps the dialog: confirm happens, declining logs child_start_declined and starts nothing", async () => {
+	const env = setupTempEnv();
+	writeCoordinatorConfig(env.agentDir, { confirmChildStarts: true });
+	const launcher = setupAutoLauncher();
+	const coord = createFakePi({ sessionId: "sess-keep-dialog", cwd: env.root, confirmAnswers: [false] });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init alpha");
+		const projDir = join(env.baseDir, "alpha");
+
+		const res = await coord.callTool("child_start", {
+			name: "w1",
+			handoff_path: join(env.root, "handoff.md"),
+			worktree_path: join(env.root, "wt-1"),
+			base_sha: SHA_1,
+		});
+
+		assert.equal(coord.confirmPrompts.length, 1);
+		assert.match(coord.confirmPrompts[0]!.title, /Start child "w1"\?/);
+		assert.match(res.content[0].text, /User declined starting child "w1"\./);
+		assert.equal(res.details.declined, true);
+		assert.equal(launcher.opened.length, 0);
+		assert.equal(readProjectState(projDir)?.children.w1, undefined);
+
+		const logs = readLogEvents(projDir);
+		const declined = logs.find((e) => e.event === "child_start_declined");
+		assert.equal(declined?.actor, "user");
+		assert.ok(!logs.some((e) => e.event === "child_approved"));
+		assert.equal(coord.notifications.filter((n) => n.message.includes("auto-confirmed")).length, 0);
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("confirmChildStarts=false never enables headless child_start: the !hasUI refusal stays byte-identical", async () => {
+	const env = setupTempEnv();
+	writeCoordinatorConfig(env.agentDir, { confirmChildStarts: false });
+	const launcher = setupAutoLauncher();
+	const projDir = join(env.baseDir, "headless");
+	const headless = createFakePi({
+		sessionId: "sess-headless-auto",
+		cwd: env.root,
+		hasUI: false,
+		entries: [
+			{
+				type: "custom",
+				customType: COORD_ROLE_ENTRY_TYPE,
+				data: { role: "coordinator", projectName: "headless", projectDir: projDir, sessionId: "sess-headless-auto" },
+			},
+		],
+	});
+	try {
+		await headless.emit("session_start");
+		const noticesBefore = headless.notifications.length;
+
+		const res = await headless.callTool("child_start", {
+			name: "w1",
+			handoff_path: join(env.root, "handoff.md"),
+			worktree_path: join(env.root, "wt-1"),
+			base_sha: SHA_1,
+		});
+
+		assert.equal(res.content[0].text, "Error: child_start requires interactive UI confirmation from the user.");
+		assert.equal(launcher.opened.length, 0);
+		assert.equal(readProjectState(projDir)?.children.w1, undefined);
+		assert.equal(headless.notifications.length, noticesBefore);
+		assert.equal(headless.confirmPrompts.length, 0);
+	} finally {
+		await headless.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("status line carries the auto tag only when confirmChildStarts=false; child role lines never do", async () => {
+	const env = setupTempEnv();
+	writeCoordinatorConfig(env.agentDir, { confirmChildStarts: false });
+	setLauncherForTesting({ isInsideTmux: () => false, isTmuxPaneAlive: () => false });
+	const coord = createFakePi({ sessionId: "sess-status-auto", cwd: env.root });
+	const child = createFakePi({
+		sessionId: "sess-status-child",
+		cwd: env.root,
+		entries: [
+			{
+				type: "custom",
+				customType: COORD_ROLE_ENTRY_TYPE,
+				data: {
+					role: "child",
+					projectName: "alpha",
+					projectDir: join(env.baseDir, "alpha"),
+					childName: "w1",
+					sessionId: "sess-status-child",
+				},
+			},
+		],
+	});
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init alpha");
+		const line = coord.statuses.get("coordinator") ?? "";
+		assert.match(line, /^coord:alpha 0\/3 auto$/);
+		// The existing prefix regex stays valid, and queue/paused/mail tags keep following it.
+		assert.match(line, /^coord:alpha 0\/3/);
+
+		await child.emit("session_start");
+		const childLine = child.statuses.get("coordinator") ?? "";
+		assert.match(childLine, /^child:alpha\/w1/);
+		assert.ok(!childLine.includes("auto"), childLine);
+	} finally {
+		await coord.emit("session_shutdown");
+		await child.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("status line is byte-identical to the pre-setting string when confirmChildStarts is on", async () => {
+	const env = setupTempEnv();
+	setLauncherForTesting({ isInsideTmux: () => false, isTmuxPaneAlive: () => false });
+	const coord = createFakePi({ sessionId: "sess-status-on", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init alpha");
+		// No coordinator.json: defaults apply, so the line is exactly what it was before.
+		assert.equal(coord.statuses.get("coordinator"), "coord:alpha 0/3");
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("/coord settings without TUI lists confirmChildStarts alongside the other settings", async () => {
+	const env = setupTempEnv();
+	writeCoordinatorConfig(env.agentDir, { confirmChildStarts: false });
+	const coord = createFakePi({ sessionId: "sess-settings-line", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		(coord.ctx as unknown as { mode: string }).mode = "text";
+		await coord.runCommand("coord", "settings");
+		let msg = coord.notifications.at(-1)?.message ?? "";
+		assert.match(msg, /confirmChildStarts=false/);
+		assert.match(msg, /launchMode=split/);
+
+		writeCoordinatorConfig(env.agentDir, { confirmChildStarts: true });
+		await coord.runCommand("coord", "settings");
+		msg = coord.notifications.at(-1)?.message ?? "";
+		assert.match(msg, /confirmChildStarts=true/);
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
 	}
 });
