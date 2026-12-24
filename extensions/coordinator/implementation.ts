@@ -33,6 +33,7 @@ import {
 	isInsideTmux as defaultIsInsideTmux,
 	isTmuxPaneAlive as defaultIsTmuxPaneAlive,
 	openTmuxTarget as defaultOpenTmuxTarget,
+	probeTmuxPanes as defaultProbeTmuxPanes,
 	prepareWorktree as defaultPrepareWorktree,
 	removeWorktree as defaultRemoveWorktree,
 	type LaunchedWindow,
@@ -46,10 +47,20 @@ import {
 	isInsideRex as defaultIsInsideRex,
 	isRexBlockAlive as defaultIsRexBlockAlive,
 	openRexTarget as defaultOpenRexTarget,
+	probeRexBlocks as defaultProbeRexBlocks,
 	resolveRexBinary,
 	type RexLaunchResult,
 	type RexTarget,
 } from "./rex-launcher.js";
+import {
+	groupProbeTargetsBySession,
+	probeMapFromResult,
+	probeMapFromSingleIdAnswer,
+	probeToken,
+	uniqueProbeIds,
+	type Probe,
+	type ProbeTarget,
+} from "./probe-cycle.js";
 import {
 	appendLog,
 	CoordinatorStoreCorruptionError,
@@ -92,6 +103,8 @@ export interface LauncherOps {
 		targetPane?: string;
 	}) => LaunchedWindow;
 	isTmuxPaneAlive: (paneId: string | null | undefined) => boolean;
+	/** Batched liveness: one `list-panes` answers every id (tri-state, T2). */
+	probePanes: (ids: readonly string[]) => Map<string, Probe>;
 	closeTmuxPane: (
 		paneId: string | null | undefined,
 		options?: { windowId?: string | null; rebalance?: boolean },
@@ -112,6 +125,7 @@ const defaultLauncherOps: LauncherOps = {
 	prepareWorktree: (params) => defaultPrepareWorktree(params),
 	openTmuxTarget: (params) => defaultOpenTmuxTarget(params),
 	isTmuxPaneAlive: (paneId) => defaultIsTmuxPaneAlive(paneId),
+	probePanes: (ids) => probeMapFromResult(defaultProbeTmuxPanes(), ids),
 	closeTmuxPane: (paneId, options) => defaultCloseTmuxPane(paneId, options),
 	inspectWorktreeForRemoval: (params) => defaultInspectWorktreeForRemoval(params),
 	removeWorktree: (inspection, options) => defaultRemoveWorktree(inspection, options),
@@ -129,7 +143,15 @@ export function setAgentDirForTesting(dir: string | null): void {
 }
 
 function getLauncherOps(): LauncherOps {
-	return { ...defaultLauncherOps, ...(testLauncherOps ?? {}) };
+	const ops: LauncherOps = { ...defaultLauncherOps, ...(testLauncherOps ?? {}) };
+	if (testLauncherOps?.isTmuxPaneAlive && !testLauncherOps.probePanes) {
+		// A fake replaced the two-valued answer but ships no batch primitive:
+		// derive the verdicts from the fake's own boolean so no call escapes to
+		// the real probeTmuxPanes. false reads as an authoritative absent, the
+		// pre-tri-state semantics; fakes that want `unknown` supply probePanes.
+		ops.probePanes = (ids) => probeMapFromSingleIdAnswer(ids, (id) => ops.isTmuxPaneAlive(id));
+	}
+	return ops;
 }
 
 /**
@@ -143,6 +165,8 @@ export interface RexOps {
 		blockId: string | null | undefined,
 		options?: { session?: string; rexBinary?: string },
 	) => boolean;
+	/** Batched liveness: one `block ls` per session answers every id in it (tri-state, T2). */
+	probeBlocks: (options: { blockIds: readonly string[]; session?: string; rexBinary?: string }) => Map<string, Probe>;
 	closeRexBlock: (
 		blockId: string | null | undefined,
 		options?: { sessionId?: string; rexBinary?: string },
@@ -154,6 +178,11 @@ const defaultRexOps: RexOps = {
 	isInsideRex: () => defaultIsInsideRex(getTerminalEnv()),
 	openRexTarget: (params) => defaultOpenRexTarget(params),
 	isRexBlockAlive: (blockId, options) => defaultIsRexBlockAlive(blockId, options),
+	probeBlocks: ({ blockIds, session, rexBinary }) =>
+		probeMapFromResult(
+			defaultProbeRexBlocks({ ...(session ? { session } : {}), ...(rexBinary ? { rexBinary } : {}) }),
+			blockIds,
+		),
 	closeRexBlock: (blockId, options) => defaultCloseRexBlock(blockId, options),
 	closeRexSession: (sessionId, options) => defaultCloseRexSession(sessionId, options),
 };
@@ -179,7 +208,16 @@ function getTerminalEnv(): NodeJS.ProcessEnv {
 }
 
 function getRexOps(): RexOps {
-	return { ...defaultRexOps, ...(testRexOps ?? {}) };
+	const ops: RexOps = { ...defaultRexOps, ...(testRexOps ?? {}) };
+	if (testRexOps?.isRexBlockAlive && !testRexOps.probeBlocks) {
+		// Same fake-compat derivation as getLauncherOps(): the single-id seam
+		// keeps answering, with the same options the per-child call passed.
+		ops.probeBlocks = ({ blockIds, session, rexBinary }) =>
+			probeMapFromSingleIdAnswer(blockIds, (id) =>
+				ops.isRexBlockAlive(id, { ...(session ? { session } : {}), ...(rexBinary ? { rexBinary } : {}) }),
+			);
+	}
+	return ops;
 }
 
 /** Params for TerminalOps.openTarget; tmux reads targetPane, rex reads the env map. */
@@ -208,6 +246,15 @@ export interface TerminalOps {
 	backend: TerminalBackend;
 	isInside: () => boolean;
 	openTarget: (params: TerminalLaunchParams) => TerminalLaunchResult;
+	/**
+	 * One batched snapshot answering every target: tmux asks `list-panes`
+	 * once for all ids; rex asks `block ls` once per distinct session
+	 * (null = current session, no `-s`). Keyed by pane/block id; targets
+	 * with a null/empty id get no entry. A failed call makes its whole
+	 * group `unknown`, never `absent`.
+	 */
+	probe: (children: readonly ProbeTarget[]) => Map<string, Probe>;
+	/** Single-id answer for the close/teardown paths; unknown there reads as "refuse to kill". */
 	isPaneAlive: (paneId: string | null | undefined, options?: { rexSessionId?: string | null }) => boolean;
 	closePane: (
 		paneId: string | null | undefined,
@@ -309,7 +356,7 @@ export function formatChildrenTable(
 	config: CoordinatorConfig,
 	options: {
 		pendingMailBySlot: ReadonlyMap<string, number>;
-		paneAliveByChild: ReadonlyMap<string, boolean>;
+		probeByChild: ReadonlyMap<string, Probe>;
 	},
 ): string {
 	const children = Object.values(state.children).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -329,9 +376,11 @@ export function formatChildrenTable(
 
 	header.push("Children:");
 	for (const child of children) {
-		const paneAlive = options.paneAliveByChild.get(child.name) ?? false;
+		const probe = options.probeByChild.get(child.name);
 		const pending = options.pendingMailBySlot.get(child.name) ?? 0;
-		const paneLabel = child.status === "queued" || child.status === "closed" ? "" : paneAlive ? " live" : " pane-off";
+		// ` pane-off` only on an authoritative absence; a failed probe reads ` probe?`.
+		const paneLabel =
+			child.status === "queued" || child.status === "closed" ? "" : probeToken(probe);
 		const mailLabel = pending > 0 ? ` mail:${pending}` : "";
 		const summary = child.lastReportSummary ? ` | ${child.lastReportSummary.slice(0, 70)}` : "";
 		header.push(
@@ -407,6 +456,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					command: params.command,
 					targetPane: params.targetPane,
 				}),
+			probe: (children) => launcher.probePanes(uniqueProbeIds(children)),
 			isPaneAlive: (paneId) => launcher.isTmuxPaneAlive(paneId),
 			closePane: (paneId, options) =>
 				launcher.closeTmuxPane(paneId, { windowId: options?.windowId, rebalance: options?.rebalance }),
@@ -455,6 +505,19 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					// teardown `rex kill` the coordinator. Split children close by block.
 					...(mode === "window" && res.sessionId ? { rexSessionId: res.sessionId } : {}),
 				};
+			},
+			probe: (children) => {
+				const out = new Map<string, Probe>();
+				// One call per distinct session; that call's ok/!ok governs its group.
+				for (const [session, ids] of groupProbeTargetsBySession(children)) {
+					const verdicts = rex.probeBlocks({
+						blockIds: ids,
+						...(session ? { session } : {}),
+						rexBinary,
+					});
+					for (const [id, verdict] of verdicts) out.set(id, verdict);
+				}
+				return out;
 			},
 			isPaneAlive: (paneId, options) =>
 				rex.isRexBlockAlive(paneId, {
@@ -511,18 +574,65 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 		}
 	}
 
-	function reconcileOfflineRunningChildren(role: RoleBinding): void {
+	/**
+	 * One batched liveness snapshot for every child a cycle could need: any
+	 * non-queued, non-closed child with a pane/block id. Keyed by child name
+	 * so reconcile, promotion, and the table share one probe exec per backend
+	 * (per rex session). Children with a null/empty id get no entry.
+	 */
+	function buildLivenessSnapshot(ops: TerminalOps, state: ProjectState): Map<string, Probe> {
+		const targets: (ProbeTarget & { name: string; paneId: string })[] = [];
+		for (const c of Object.values(state.children)) {
+			if (c.status === "queued" || c.status === "closed" || !c.tmuxPaneId) continue;
+			targets.push({
+				name: c.name,
+				paneId: c.tmuxPaneId,
+				...(c.rexSessionId ? { rexSessionId: c.rexSessionId } : {}),
+			});
+		}
+		if (targets.length === 0) return new Map();
+		// A seam (or a future ops bug) that throws reads as "no answer": every
+		// id falls through to unknown below. A failed probe must never crash a
+		// cycle, and never reaches reconcile as absent.
+		let byId: Map<string, Probe>;
+		try {
+			byId = ops.probe(targets);
+		} catch {
+			byId = new Map();
+		}
+		const byName = new Map<string, Probe>();
+		for (const t of targets) byName.set(t.name, byId.get(t.paneId) ?? "unknown");
+		return byName;
+	}
+
+	/**
+	 * Cycle verdict for one child. A child with no id has nothing to probe:
+	 * that absence is structural (no pane exists to be alive in), matching the
+	 * old `isPaneAlive(null) === false`, and is never a probe failure. An id
+	 * with no entry in the snapshot means the answer was incomplete: unknown.
+	 */
+	function childProbe(child: ChildRecord, probes: ReadonlyMap<string, Probe>): Probe {
+		if (!child.tmuxPaneId) return "absent";
+		return probes.get(child.name) ?? "unknown";
+	}
+
+	/**
+	 * Move running children to `offline` only on an authoritative `absent`
+	 * from the batched snapshot. A failed probe (unknown) writes neither
+	 * status nor log. Callers that already built the cycle snapshot pass it
+	 * in; building one here costs a single batched exec.
+	 */
+	function reconcileOfflineRunningChildren(role: RoleBinding, probes?: ReadonlyMap<string, Probe>): void {
 		if (role.role !== "coordinator") return;
 		if (!hasTerminalHost()) return;
-		const { config } = readCurrentConfig();
-		const ops = getTerminalOps(config);
 
 		const snapshot = readStateSafe(role.projectDir, activeCtx);
 		if (!snapshot) return;
 
+		const cycle = probes ?? buildLivenessSnapshot(getTerminalOps(readCurrentConfig().config), snapshot);
+
 		const deadRunning = Object.values(snapshot.children).filter(
-			(c) =>
-				c.status === "running" && c.tmuxPaneId && !ops.isPaneAlive(c.tmuxPaneId, { rexSessionId: c.rexSessionId }),
+			(c) => c.status === "running" && c.tmuxPaneId && cycle.get(c.name) === "absent",
 		);
 		if (deadRunning.length === 0) return;
 
@@ -551,13 +661,21 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 	 * 1. Waiting/done/blocked children with pending mail (if live, mark running; if offline, leave for /coord open).
 	 * 2. Oldest approved queued child (opens a terminal window/split on the resolved backend).
 	 */
-	function promoteQueuedChildren(role: RoleBinding, ctx: ExtensionContext | null): string[] {
+	function promoteQueuedChildren(
+		role: RoleBinding,
+		ctx: ExtensionContext | null,
+		probes?: ReadonlyMap<string, Probe>,
+	): string[] {
 		if (role.role !== "coordinator") return [];
 		if (!hasTerminalHost()) return [];
 
-		reconcileOfflineRunningChildren(role);
 		const { config } = readCurrentConfig();
 		const ops = getTerminalOps(config, ctx);
+		// One snapshot serves reconcile and every mail candidate in this cycle;
+		// callers that already probed pass it in, so a tick never pays twice.
+		const stateForCycle = readStateSafe(role.projectDir, ctx);
+		const cycle = probes ?? (stateForCycle ? buildLivenessSnapshot(ops, stateForCycle) : new Map<string, Probe>());
+		reconcileOfflineRunningChildren(role, cycle);
 		const launchedNames: string[] = [];
 
 		for (let step = 0; step < config.maxRunningChildren; step++) {
@@ -570,8 +688,13 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 
 			if (candidate.kind === "mail") {
 				const child = candidate.child;
-				const alive = ops.isPaneAlive(child.tmuxPaneId, { rexSessionId: child.rexSessionId });
-				if (!alive) {
+				const verdict = childProbe(child, cycle);
+				if (verdict === "unknown") {
+					// The probe could not answer this cycle: write nothing and
+					// retry on the next tick instead of marking the child offline.
+					continue;
+				}
+				if (verdict === "absent") {
 					mutateProjectState(role.projectDir, role.projectName, (s) => {
 						const cur = s.children[child.name];
 						if (cur && cur.status !== "closed") {
@@ -754,7 +877,14 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 	function tick(): void {
 		if (!activeRole || !activeCtx) return;
 		if (activeRole.role === "coordinator") {
-			promoteQueuedChildren(activeRole, activeCtx);
+			// One batched snapshot per cycle answers reconcile, promotion, and the
+			// status refresh below: at most one probe exec per backend (per rex
+			// session). Without a terminal host nothing is probed, as before.
+			const cycleState = hasTerminalHost() ? readStateSafe(activeRole.projectDir, activeCtx) : null;
+			const probes = cycleState
+				? buildLivenessSnapshot(getTerminalOps(readCurrentConfig().config, activeCtx), cycleState)
+				: undefined;
+			promoteQueuedChildren(activeRole, activeCtx, probes);
 		}
 		delivery.pollAndDeliver();
 		refreshStatusBar(activeCtx);
@@ -1075,8 +1205,12 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			};
 		}
 
-		reconcileOfflineRunningChildren(activeRole);
 		const ops = getTerminalOps(config);
+		// One fresh snapshot for this panel build: reconcile and every row share
+		// the same batched answer instead of probing child by child.
+		const preState = readStateSafe(activeRole.projectDir, ctx);
+		const probes = preState ? buildLivenessSnapshot(ops, preState) : new Map<string, Probe>();
+		reconcileOfflineRunningChildren(activeRole, probes);
 		const state = readStateSafe(activeRole.projectDir, ctx);
 		const pendingMap = state ? getPendingMailMap(state) : new Map<string, number>();
 		const children = state
@@ -1084,7 +1218,10 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 					.map((record) => ({
 						record,
-						paneAlive: ops.isPaneAlive(record.tmuxPaneId, { rexSessionId: record.rexSessionId }),
+						// The panel column is binary, so only an authoritative absence
+						// reads as off; a failed probe shows "live" here. The text
+						// table carries the distinct ` probe?` token instead.
+						paneAlive: childProbe(record, probes) !== "absent",
 						pendingMail: pendingMap.get(record.name) ?? 0,
 					}))
 			: [];
@@ -1401,16 +1538,15 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			}
 
 			if (sub === "list" || sub === "status") {
-				reconcileOfflineRunningChildren(activeRole);
-				const state = readStateSafe(activeRole.projectDir, ctx);
-				if (!state) return;
 				const ops = getTerminalOps(config);
+				const preState = readStateSafe(activeRole.projectDir, ctx);
+				if (!preState) return;
+				// One snapshot per invocation: reconcile and the table share it.
+				const probes = buildLivenessSnapshot(ops, preState);
+				reconcileOfflineRunningChildren(activeRole, probes);
+				const state = readStateSafe(activeRole.projectDir, ctx) ?? preState;
 				const pendingMailBySlot = getPendingMailMap(state);
-				const paneAliveByChild = new Map<string, boolean>();
-				for (const child of Object.values(state.children)) {
-					paneAliveByChild.set(child.name, ops.isPaneAlive(child.tmuxPaneId, { rexSessionId: child.rexSessionId }));
-				}
-				notifySafe(ctx, formatChildrenTable(state, config, { pendingMailBySlot, paneAliveByChild }), "info");
+				notifySafe(ctx, formatChildrenTable(state, config, { pendingMailBySlot, probeByChild: probes }), "info");
 				return;
 			}
 
@@ -2339,19 +2475,18 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			if (!activeRole || activeRole.role !== "coordinator") {
 				return textResult("Error: child_list is only available in an active coordinator session.");
 			}
-			reconcileOfflineRunningChildren(activeRole);
-			const state = readStateSafe(activeRole.projectDir, ctx);
-			if (!state) {
-				return textResult("Error: Project state is unreadable.");
-			}
 			const { config } = readCurrentConfig();
 			const ops = getTerminalOps(config);
-			const pendingMailBySlot = getPendingMailMap(state);
-			const paneAliveByChild = new Map<string, boolean>();
-			for (const child of Object.values(state.children)) {
-				paneAliveByChild.set(child.name, ops.isPaneAlive(child.tmuxPaneId, { rexSessionId: child.rexSessionId }));
+			const preState = readStateSafe(activeRole.projectDir, ctx);
+			if (!preState) {
+				return textResult("Error: Project state is unreadable.");
 			}
-			const text = formatChildrenTable(state, config, { pendingMailBySlot, paneAliveByChild });
+			// One snapshot per invocation: reconcile and the table share it.
+			const probes = buildLivenessSnapshot(ops, preState);
+			reconcileOfflineRunningChildren(activeRole, probes);
+			const state = readStateSafe(activeRole.projectDir, ctx) ?? preState;
+			const pendingMailBySlot = getPendingMailMap(state);
+			const text = formatChildrenTable(state, config, { pendingMailBySlot, probeByChild: probes });
 			return textResult(text, {
 				projectName: state.projectName,
 				paused: state.paused,

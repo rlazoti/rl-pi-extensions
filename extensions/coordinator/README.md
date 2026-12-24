@@ -114,6 +114,35 @@ own timeouts. `isTmuxPaneAlive` / `isRexBlockAlive` answer on top of the primiti
 their old boolean contract — unknown reads as "not alive" there; callers that must tell
 offline apart from unprobed use the probe result directly.
 
+### What the coordinator does with a verdict (`probe-cycle.ts`)
+
+The reconcile pass, the promotion pass, and the status table share ONE batched
+snapshot per consumer cycle — a map child-name → `Probe` built once and passed
+between them. The call counts follow from the backends:
+
+- **tmux:** one `list-panes` answers every child, in any mix of windows.
+- **rex split:** children share the coordinator's session — one `block ls`, no `-s`.
+- **rex window:** one `block ls` per *distinct* `rexSessionId` — the worst case for
+  K children with their own sessions is K calls per cycle, never K × passes.
+
+The tri-state is consumed at every decision point:
+
+| Verdict | Reconcile (running child) | Promotion candidate (waiting/done/blocked with mail) | Table token |
+|---|---|---|---|
+| `alive` | stays running | promoted back to `running` (its pane still answers) | ` live` |
+| `absent` | → `offline`, `child_marked_offline` logged | marked `offline`, not promoted | ` pane-off` |
+| `unknown` | **stays running — nothing is written** | **skipped this cycle, retried next** | ` probe?` |
+
+A fresh `queued` launch consults no probe — it has no pane to check yet.
+
+`unknown` never writes project state and never logs an offline event; a wedged tmux
+server or a missing rex CLI says nothing, so it moves nothing. A candidate skipped
+for `unknown` needs no rescue: every later cycle (tick, `child_list`, tool calls)
+re-runs promotion on its own snapshot, so the child is picked up as soon as a probe
+answers. A fake that supplies only `isTmuxPaneAlive` / `isRexBlockAlive` keeps the
+old two-valued semantics: the batched op derives from the boolean, so `false` stays
+an authoritative absence there (see `probeMapFromSingleIdAnswer`).
+
 ## Safety and limits
 
 - **Fork safety:** `/fork` and `/clone` copy entries into a session with a new ID. The extension checks `saved.sessionId === currentSessionId`, so forks never inherit a coordinator or child role.

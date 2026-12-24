@@ -14,6 +14,7 @@ import coordinatorExtension, {
 	setTerminalEnvForTesting,
 } from "./implementation.ts";
 import { SETTING_ROWS } from "./panel.ts";
+import type { Probe } from "./probe-cycle.ts";
 import { buildFreshChildCommand, buildReopenChildCommand } from "./launcher.ts";
 import { listPendingMail, mutateProjectState, readProjectState } from "./store.ts";
 
@@ -1296,6 +1297,7 @@ interface BackendHarness {
 	tmuxCloseArgs: Array<{ paneId: string | null; options: Record<string, unknown> | undefined }>;
 	rexOpens: Array<Record<string, unknown>>;
 	rexAliveChecks: Array<{ blockId: string | null; session?: string; rexBinary?: string }>;
+	rexProbeCalls: Array<{ blockIds: string[]; session?: string; rexBinary?: string }>;
 	rexCloseBlocks: Array<{ blockId: string | null; options?: Record<string, unknown> }>;
 	rexCloseSessions: Array<{ sessionId: string }>;
 	liveBlocks: Set<string>;
@@ -1319,6 +1321,7 @@ function setupBackendCase(cfg: {
 		tmuxCloseArgs: [],
 		rexOpens: [],
 		rexAliveChecks: [],
+		rexProbeCalls: [],
 		rexCloseBlocks: [],
 		rexCloseSessions: [],
 		liveBlocks: new Set(),
@@ -1380,6 +1383,16 @@ function setupBackendCase(cfg: {
 				rexBinary: options?.rexBinary,
 			});
 			return Boolean(blockId && h.liveBlocks.has(blockId));
+		},
+		probeBlocks: (options) => {
+			h.rexProbeCalls.push({
+				blockIds: [...options.blockIds],
+				session: options.session,
+				rexBinary: options.rexBinary,
+			});
+			return new Map(
+				options.blockIds.map((id) => [id, (h.liveBlocks.has(id) ? "alive" : "absent") as Probe]),
+			);
 		},
 		closeRexBlock: (blockId, options) => {
 			h.rexCloseBlocks.push({ blockId: blockId ?? null, ...(options ? { options: { ...options } } : {}) });
@@ -1904,6 +1917,323 @@ test("/coord settings without TUI lists confirmChildStarts alongside the other s
 		await coord.runCommand("coord", "settings");
 		msg = coord.notifications.at(-1)?.message ?? "";
 		assert.match(msg, /confirmChildStarts=true/);
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// probe-batch (T2): one batched snapshot per consumer cycle, and a probe that
+// cannot answer never moves a child to offline. The invariant, the call
+// counts, the promotion skip, and the fake-compat derivation.
+// ---------------------------------------------------------------------------
+
+type BatchMode = "alive" | "throw" | "unknown" | "absent";
+
+/**
+ * Tmux launcher fake whose BATCHED probe op is switchable and counted.
+ * `alive` answers by membership; `throw` is the wedged host (runner throws);
+ * `unknown` is the {ok:false} reading (every id unknown); `absent` is the
+ * one verdict that may still mark children offline.
+ */
+function setupBatchTmuxLauncher(): {
+	stats: { batchCalls: number; mode: BatchMode };
+	alive: Set<string>;
+	launches: Array<{ windowName: string; paneId: string }>;
+} {
+	const stats = { batchCalls: 0, mode: "alive" as BatchMode };
+	const alive = new Set<string>();
+	const launches: Array<{ windowName: string; paneId: string }> = [];
+	let nextPane = 1;
+	setLauncherForTesting({
+		isInsideTmux: () => true,
+		prepareWorktree: (params) => ({
+			ok: true,
+			worktreePath: params.worktreePath,
+			headSha: params.baseSha.toLowerCase(),
+			created: false,
+		}),
+		openTmuxTarget: (params) => {
+			const paneId = `%${nextPane++}`;
+			alive.add(paneId);
+			launches.push({ windowName: params.windowName, paneId });
+			return { windowId: `@${nextPane}`, paneId };
+		},
+		isTmuxPaneAlive: (paneId) => Boolean(paneId && alive.has(paneId)),
+		probePanes: (ids): Map<string, Probe> => {
+			stats.batchCalls += 1;
+			if (stats.mode === "throw") throw new Error("tmux server wedged: probe timed out");
+			if (stats.mode === "unknown") return new Map(ids.map((id) => [id, "unknown" as Probe]));
+			if (stats.mode === "absent") return new Map(ids.map((id) => [id, "absent" as Probe]));
+			return new Map(ids.map((id) => [id, (alive.has(id) ? "alive" : "absent") as Probe]));
+		},
+	});
+	return { stats, alive, launches };
+}
+
+/** Drive exactly one poll cycle: agent_settled schedules a tick on a 0 ms timer. */
+async function runOneTick(coord: FakeSession): Promise<void> {
+	await coord.emit("agent_settled");
+	await new Promise((r) => setTimeout(r, 30));
+}
+
+test("invariant: a throwing or unknown probe leaves running children running, logs nothing, and renders probe?", async () => {
+	const env = setupTempEnv();
+	const L = setupBatchTmuxLauncher();
+	const coord = createFakePi({ sessionId: "sess-inv", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init invproj");
+		const projDir = join(env.baseDir, "invproj");
+		await startOneChild(coord, env.root, "w1");
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "running");
+
+		// The host wedges: every probe call throws. The old reading treated a
+		// failed probe as "not alive" and marked the child offline — that is
+		// the bug this lane kills.
+		L.stats.mode = "throw";
+		await runOneTick(coord);
+
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "running");
+		assert.ok(
+			!readLogEvents(projDir).some((e) => e.event === "child_marked_offline"),
+			JSON.stringify(readLogEvents(projDir)),
+		);
+
+		// The table renders the distinct unknown token, never the dead token.
+		coord.notifications.length = 0;
+		await coord.runCommand("coord", "list");
+		const msg = coord.notifications.at(-1)?.message ?? "";
+		assert.match(msg, /- w1 \| running probe\?/);
+		assert.ok(!msg.includes("pane-off"), msg);
+
+		// A batched answer of pure unknowns (the {ok:false} reading) behaves
+		// the same: no transition, no log, probe? stays.
+		L.stats.mode = "unknown";
+		await runOneTick(coord);
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "running");
+		assert.ok(!readLogEvents(projDir).some((e) => e.event === "child_marked_offline"));
+
+		coord.notifications.length = 0;
+		const res2 = await coord.callTool("child_list");
+		const msg2 = res2.content[0].text as string;
+		assert.match(msg2, /- w1 \| running probe\?/);
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("batch counts: 3 tmux children ask the backend exactly once per cycle (list, child_list, and a full tick)", async () => {
+	const env = setupTempEnv();
+	const L = setupBatchTmuxLauncher();
+	const coord = createFakePi({ sessionId: "sess-count", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init countproj");
+		for (let i = 1; i <= 3; i++) {
+			await startOneChild(coord, env.root, `w${i}`);
+		}
+		assert.equal(L.launches.length, 3);
+
+		L.stats.batchCalls = 0;
+		await coord.runCommand("coord", "list");
+		assert.equal(L.stats.batchCalls, 1, "/coord list reconciles and renders from ONE batch");
+
+		L.stats.batchCalls = 0;
+		await coord.callTool("child_list");
+		assert.equal(L.stats.batchCalls, 1, "child_list reconciles and renders from ONE batch");
+
+		// reconcile + promotion + status refresh in one tick: still one exec.
+		L.stats.batchCalls = 0;
+		await runOneTick(coord);
+		assert.equal(L.stats.batchCalls, 1, "a full tick must not re-probe per child");
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("authoritative absence still transitions running to offline with its log event and the pane-off token", async () => {
+	const env = setupTempEnv();
+	const L = setupBatchTmuxLauncher();
+	const coord = createFakePi({ sessionId: "sess-absent", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init absproj");
+		const projDir = join(env.baseDir, "absproj");
+		await startOneChild(coord, env.root, "w1");
+
+		L.stats.mode = "absent";
+		await runOneTick(coord);
+
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "offline");
+		const offline = readLogEvents(projDir).filter((e) => e.event === "child_marked_offline");
+		assert.equal(offline.length, 1);
+		assert.equal(offline[0]?.child, "w1");
+
+		coord.notifications.length = 0;
+		await coord.runCommand("coord", "list");
+		const msg = coord.notifications.at(-1)?.message ?? "";
+		assert.match(msg, /- w1 \| offline pane-off/);
+		assert.ok(!msg.includes("probe?"), msg);
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("promotion: an unknown mail candidate is skipped with zero writes, then promoted once a later cycle says alive", async () => {
+	const env = setupTempEnv();
+	const L = setupBatchTmuxLauncher();
+	const coord = createFakePi({ sessionId: "sess-promo", cwd: env.root });
+	let w1: FakeSession | undefined;
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init promoproj");
+		const projDir = join(env.baseDir, "promoproj");
+		await startOneChild(coord, env.root, "w1");
+
+		// w1 reports done (frees the slot, mails the coordinator), then the
+		// coordinator replies (mail queued FOR w1 -> w1 becomes the candidate).
+		const childSessionFile = join(env.root, "w1.jsonl");
+		writeFileSync(childSessionFile, "{}\n", "utf8");
+		process.env.PI_COORD_ROLE = "child";
+		process.env.PI_COORD_PROJECT = projDir;
+		process.env.PI_COORD_PROJECT_NAME = "promoproj";
+		process.env.PI_COORD_CHILD = "w1";
+		w1 = createFakePi({ sessionId: "sess-w1-promo", sessionFile: childSessionFile, cwd: join(env.root, "wt-w1") });
+		await w1.emit("session_start");
+		delete process.env.PI_COORD_ROLE;
+		delete process.env.PI_COORD_PROJECT;
+		delete process.env.PI_COORD_PROJECT_NAME;
+		delete process.env.PI_COORD_CHILD;
+		await w1.callTool("child_report", { status: "done", summary: "All items pass.", report_path: "R.md" });
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "done");
+
+		// The probe cannot answer, so every promote entry point (child_send's
+		// own promote, the tick below) must skip the candidate WITHOUT a write.
+		L.stats.mode = "unknown";
+		await coord.callTool("child_send", {
+			name: "w1",
+			kind: "correction",
+			finding_id: "F1",
+			body: "One more edge case, please.",
+		});
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "done");
+
+		const projFile = join(projDir, ".coord", "project.json");
+		await runOneTick(coord); // let any pending delivery settle first
+		const before = readFileSync(projFile, "utf8");
+		await runOneTick(coord);
+		const after = readFileSync(projFile, "utf8");
+		assert.equal(after, before, "an unknown verdict must not write the project state at all");
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "done");
+		assert.ok(!readLogEvents(projDir).some((e) => e.event === "child_marked_offline"));
+
+		// A later cycle that CAN answer alive promotes the child.
+		L.stats.mode = "alive";
+		await runOneTick(coord);
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "running");
+	} finally {
+		if (w1) await w1.emit("session_shutdown");
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("rex batch counts: split children share ONE block ls; K distinct window sessions cost exactly K calls", async () => {
+	// Split mode: every child lives in the coordinator's own rex session.
+	const h = setupBackendCase({
+		terminal: "rex",
+		launchMode: "split",
+		rexBinary: "rex-test-bin",
+		terminalEnv: { REX_BLOCK: "block:coord" },
+	});
+	const coord = createFakePi({ sessionId: "sess-rex-count", cwd: h.env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init rexcount");
+		for (let i = 1; i <= 3; i++) {
+			await startOneChild(coord, h.env.root, `w${i}`);
+		}
+		assert.equal(h.rexOpens.length, 3);
+
+		h.rexProbeCalls.length = 0;
+		await coord.runCommand("coord", "list");
+		assert.equal(h.rexProbeCalls.length, 1, "one block ls answers every split child in the shared session");
+		assert.equal(h.rexProbeCalls[0]!.session, undefined, "shared session means probe WITHOUT -s");
+		assert.deepEqual([...h.rexProbeCalls[0]!.blockIds].sort(), ["block:fake-1", "block:fake-2", "block:fake-3"]);
+
+		h.rexProbeCalls.length = 0;
+		await runOneTick(coord);
+		assert.equal(h.rexProbeCalls.length, 1, "a full tick shares the one per-session batch");
+	} finally {
+		await coord.emit("session_shutdown");
+		h.env.cleanup();
+	}
+
+	// Window mode: each child OWNS a session — the documented worst case of
+	// one call per child is really one call per distinct session.
+	const h2 = setupBackendCase({
+		terminal: "rex",
+		launchMode: "window",
+		terminalEnv: { REX_BLOCK: "block:coord" },
+	});
+	const coord2 = createFakePi({ sessionId: "sess-rex-count2", cwd: h2.env.root });
+	try {
+		await coord2.emit("session_start");
+		await coord2.runCommand("coord", "init rexcount2");
+		await startOneChild(coord2, h2.env.root, "a1");
+		await startOneChild(coord2, h2.env.root, "a2");
+
+		h2.rexProbeCalls.length = 0;
+		await coord2.runCommand("coord", "list");
+		assert.equal(h2.rexProbeCalls.length, 2, "two distinct child sessions cost exactly two calls");
+		assert.deepEqual(
+			[...new Set(h2.rexProbeCalls.map((c) => c.session))].sort(),
+			["session:fake-1", "session:fake-2"],
+		);
+	} finally {
+		await coord2.emit("session_shutdown");
+		h2.env.cleanup();
+	}
+});
+
+test("fake-compat pin: a launcher with only isTmuxPaneAlive keeps the two-valued semantics (false marks offline)", async () => {
+	const env = setupTempEnv();
+	const alive = new Set<string>();
+	let nextPane = 1;
+	setLauncherForTesting({
+		isInsideTmux: () => true,
+		prepareWorktree: (params) => ({
+			ok: true,
+			worktreePath: params.worktreePath,
+			headSha: params.baseSha.toLowerCase(),
+			created: false,
+		}),
+		openTmuxTarget: () => {
+			const paneId = `%${nextPane++}`;
+			alive.add(paneId);
+			return { windowId: `@${nextPane}`, paneId };
+		},
+		// NO probePanes supplied: the batch op must derive from this boolean,
+		// so pre-T2 fakes stay valid and false keeps its authoritative reading.
+		isTmuxPaneAlive: (paneId) => Boolean(paneId && alive.has(paneId)),
+	});
+	const coord = createFakePi({ sessionId: "sess-compat", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init compatproj");
+		const projDir = join(env.baseDir, "compatproj");
+		await startOneChild(coord, env.root, "w1");
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "running");
+
+		alive.clear(); // the fake now answers "gone" — an authoritative absence
+		await runOneTick(coord);
+		assert.equal(readProjectState(projDir)?.children.w1?.status, "offline");
+		assert.ok(readLogEvents(projDir).some((e) => e.event === "child_marked_offline"));
 	} finally {
 		await coord.emit("session_shutdown");
 		env.cleanup();
