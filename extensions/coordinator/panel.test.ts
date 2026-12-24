@@ -318,6 +318,84 @@ test("Terminal backend row shows the setting with its resolved value; help names
 	assert.ok(explicit.some((l) => l.includes("tmux (tmux)")));
 });
 
+test("Confirm child starts row sits after Max automatic messages and before Projects folder", () => {
+	// Resolved by label, never by absolute index: a past panel change broke fixed
+	// indices when Terminal backend joined the list.
+	const labels = SETTING_ROWS.map((r) => r.label);
+	const i = labels.indexOf("Confirm child starts");
+	assert.ok(i >= 0, "Confirm child starts row exists");
+	assert.equal(labels[i - 1], "Max automatic messages");
+	assert.equal(labels[i + 1], "Projects folder");
+});
+
+test("Confirm child starts row renders the current value for true and false snapshots", () => {
+	const on = settingsRender(makeSnapshot({ config: { ...makeSnapshot().config, confirmChildStarts: true } }));
+	assert.ok(on.some((l) => l.includes("Confirm child starts") && l.includes("true")));
+	const off = settingsRender(makeSnapshot({ config: { ...makeSnapshot().config, confirmChildStarts: false } }));
+	assert.ok(off.some((l) => l.includes("Confirm child starts") && l.includes("false")));
+});
+
+test("Confirm child starts cycles true -> false -> true and persists each direction through the injected save", async () => {
+	const snap = makeSnapshot();
+	const saved: CoordinatorConfig[] = [];
+	const actions: CoordinatorPanelActions = {
+		loadSnapshot: () => snap,
+		togglePause: async () => "",
+		setChildLevel: async () => "",
+		setChildRounds: async () => "",
+		updateConfig: async (next) => {
+			snap.config = next;
+			saved.push(next);
+			return "Saved settings.";
+		},
+	};
+	const panel = new CoordinatorPanel(fakeTui(30).tui, fakeTheme(), actions, () => {}, { initialTab: "settings" });
+	// Bounded walk by key, so a removed row fails an assertion instead of spinning.
+	for (let i = 0; i < SETTING_ROWS.length && panel.selectedSettingKey !== "confirmChildStarts"; i++) {
+		panel.handleInput("j");
+	}
+	assert.equal(panel.selectedSettingKey, "confirmChildStarts");
+
+	panel.handleInput("="); // right: true -> false
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(saved.at(-1)?.confirmChildStarts, false);
+	assert.equal(snap.config.confirmChildStarts, false);
+
+	panel.handleInput(" "); // Enter/space cycles, same mechanism as Launch mode: false -> true
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(saved.at(-1)?.confirmChildStarts, true);
+
+	panel.handleInput("-"); // left toggles as well: true -> false
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(saved.at(-1)?.confirmChildStarts, false);
+});
+
+test("Confirm child starts help states that false launches automatically without a confirmation dialog", () => {
+	const spec = SETTING_ROWS.find((r) => r.key === "confirmChildStarts");
+	assert.ok(spec, "confirmChildStarts row exists");
+	const snap = makeSnapshot();
+	const help = typeof spec.help === "function" ? spec.help(snap.config, snap) : spec.help;
+	assert.match(help, /false/);
+	assert.match(help, /confirmation dialog/i);
+	assert.match(help, /auto/i);
+
+	// The focused row's help also reaches the rendered frame.
+	const actions: CoordinatorPanelActions = {
+		loadSnapshot: () => snap,
+		togglePause: async () => "",
+		setChildLevel: async () => "",
+		setChildRounds: async () => "",
+		updateConfig: async () => "Saved",
+	};
+	const panel = new CoordinatorPanel(fakeTui(40).tui, fakeTheme(), actions, () => {}, { initialTab: "settings" });
+	for (let i = 0; i < SETTING_ROWS.length && panel.selectedSettingKey !== "confirmChildStarts"; i++) {
+		panel.handleInput("j");
+	}
+	const joined = panel.render(90).join(" ").replace(/\s+/g, " ");
+	assert.ok(joined.includes("confirmation dialog"), "rendered help names the confirmation dialog");
+	assert.ok(/false\s*=/.test(joined), "rendered help states the false value");
+});
+
 test("Non-coordinator session shows Start coordinator prompt and Enter/i returns init action", () => {
 	const snap = makeSnapshot({ role: null, children: [], runningCount: 0, queuedCount: 0 });
 	const results: CoordinatorPanelResult[] = [];

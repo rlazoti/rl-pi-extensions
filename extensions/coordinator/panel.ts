@@ -103,6 +103,12 @@ export const SETTING_ROWS: readonly SettingRowSpec[] = [
 		format: (c) => String(c.maxAutomaticMessages),
 	},
 	{
+		key: "confirmChildStarts",
+		label: "Confirm child starts",
+		help: "true = child_start asks before launching; false = children start automatically, no confirmation dialog.",
+		format: (c) => String(c.confirmChildStarts),
+	},
+	{
 		key: "baseDir",
 		label: "Projects folder",
 		help: "Directory where <project>/ handoffs, reports, and .coord/ live (press Enter to edit).",
@@ -335,6 +341,8 @@ export class CoordinatorPanel implements Component, Focusable {
 		} else if (spec.key === "maxAutomaticMessages") {
 			const val = clamp(cur.maxAutomaticMessages + delta, 1, MAX_ALLOWED_AUTO_MESSAGES);
 			if (val !== cur.maxAutomaticMessages) next = { ...cur, maxAutomaticMessages: val };
+		} else if (spec.key === "confirmChildStarts") {
+			next = { ...cur, confirmChildStarts: !cur.confirmChildStarts };
 		}
 
 		if (next) {
@@ -489,7 +497,7 @@ export class CoordinatorPanel implements Component, Focusable {
 			return;
 		}
 		if (matchesKey(data, Key.enter) || data === " ") {
-			if (spec.key === "launchMode" || spec.key === "terminal") {
+			if (spec.key === "launchMode" || spec.key === "terminal" || spec.key === "confirmChildStarts") {
 				this.adjustSetting(1);
 			}
 		}

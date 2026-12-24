@@ -21,7 +21,7 @@ Project files live in `~/.pi/coordinator/<project>/` so multiple coordinators ca
 
 ## Tools
 
-- `child_start` (coordinator): starts one child or a batch (`children: [...]`) with **one** confirmation dialog from you. Omitting `worktree_path` auto-creates a detached git worktree at `~/.pi/coordinator/<project>/worktrees/<name>` from the current repo. Launches up to `maxRunningChildren` immediately and queues the rest.
+- `child_start` (coordinator): starts one child or a batch (`children: [...]`) with **one** confirmation dialog from you (skipped when `confirmChildStarts: false`; see [Child-start confirmation](#child-start-confirmation-confirmchildstarts)). Omitting `worktree_path` auto-creates a detached git worktree at `~/.pi/coordinator/<project>/worktrees/<name>` from the current repo. Launches up to `maxRunningChildren` immediately and queues the rest.
 - `child_send` (coordinator): sends a `correction`, `answer`, or `change` to a child.
   - For `bounded` children: `correction` (with unique `finding_id`, `acceptance_item`, and `evidence`, within `maxRounds`, and unchanged handoff) and `answer` (with a verbatim `handoff_quote` found in the handoff) send automatically, up to `maxAutomaticMessages`.
   - Always confirms with you: `ask`-level children, `change`, repeated `finding_id`, modified handoff, missing evidence/quote, or hitting `maxAutomaticMessages`.
@@ -41,8 +41,30 @@ Project files live in `~/.pi/coordinator/<project>/` so multiple coordinators ca
 | `rexBinary` | `""` (PATH lookup) | Path to the `rex` CLI when it is not on `PATH` (macOS app-bundle fallback applies) |
 | `baseDir` | `~/.pi/coordinator` | Base folder for projects (`PI_COORDINATOR_DIR` overrides) |
 | `guardedCommands` | `git push`, `gh pr` writes, `gh issue` writes | Full list of CLI command prefixes that require user confirmation before running. Edit via `/coord settings` to add your own CLIs, remove defaults, or clear the list (`[]`) to turn the guard off |
+| `confirmChildStarts` | `true` | `false` makes `child_start` launch children without the confirmation dialog. Editable in the JSON file and on the `Confirm child starts` row in `/coord settings` (`←`/`→`, `Enter`/`Space` toggle it). See [Child-start confirmation](#child-start-confirmation-confirmchildstarts) |
 
 Invalid values fall back to defaults with a warning.
+
+## Child-start confirmation (`confirmChildStarts`)
+
+By default `child_start` opens one confirmation dialog listing the children before any launch. Set
+`confirmChildStarts` to `false` to launch without that dialog; the coordinator starts children on its
+own. The setting is editable in `coordinator.json` and on the `Confirm child starts` row in the
+`/coord settings` panel (arrow keys, `Enter`/`Space` cycle `true → false`).
+
+- **Status bar:** when off, the status line shows `coord:<name> <n>/<max> auto…` — the `auto` tag is a
+  standing reminder that launches skip confirmation.
+- **Audit trail:** each auto-started child logs a `child_approved` entry with actor
+  `coordinator-auto` and `details.autoConfirmed: true`, so auto launches stay distinguishable from
+  user-approved ones in the project log.
+
+Limits:
+
+- **Auto is not headless.** A session with no UI (`!hasUI`) still refuses to start children; auto mode
+  only skips the dialog, it does not launch where there is no interactive session.
+- **You are still told.** One `info` notification fires per launch naming the children that started.
+- **Invalid values warn and keep `true`.** A non-boolean `confirmChildStarts` falls back to the safe
+  default (confirmation on) with a warning, never to `false`.
 
 ## Terminal backends (`terminal`)
 
