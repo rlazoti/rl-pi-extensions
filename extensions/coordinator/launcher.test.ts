@@ -12,8 +12,11 @@ import {
 	isTmuxPaneAlive,
 	openTmuxTarget,
 	openTmuxWindow,
+	probeTmuxPanes,
 	prepareWorktree,
+	PROBE_TIMEOUT_MS,
 	removeWorktree,
+	type CommandRunner,
 	UNSET_ENV_VARS,
 } from "./launcher.ts";
 
@@ -92,6 +95,136 @@ test("prepareWorktree verifies baseSha on existing repo and creates detached wor
 		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------------------
+// probeTmuxPanes — tri-state batched liveness, fake-runner table
+// ---------------------------------------------------------------------------
+
+interface RecordedCall {
+	file: string;
+	args: string[];
+	options?: { cwd?: string; timeoutMs?: number };
+}
+
+function recordingRunner(outputs: (string | Error)[]): { run: CommandRunner; calls: RecordedCall[] } {
+	const calls: RecordedCall[] = [];
+	let i = 0;
+	return {
+		calls,
+		run: (file, args, options) => {
+			calls.push({ file, args, options });
+			const out = outputs[Math.min(i, outputs.length - 1)];
+			i += 1;
+			if (out instanceof Error) throw out;
+			return out;
+		},
+	};
+}
+
+test("probeTmuxPanes answers for every pane from ONE list-panes exec, capped at PROBE_TIMEOUT_MS", () => {
+	assert.equal(PROBE_TIMEOUT_MS, 1500, "probe cap is 1500 ms by design; changing it must be deliberate");
+	const fake = recordingRunner(["%1\n%2\n%3\n"]);
+	const result = probeTmuxPanes({ tmuxSocket: "sock", run: fake.run });
+	assert.equal(result.ok, true);
+	if (result.ok) {
+		assert.deepEqual([...result.ids].sort(), ["%1", "%2", "%3"]);
+	}
+	assert.equal(fake.calls.length, 1, "one exec must answer for all panes — no per-child probe");
+	assert.deepEqual(fake.calls[0]!.args, ["-L", "sock", "list-panes", "-a", "-F", "#{pane_id}"]);
+	assert.equal(fake.calls[0]!.options?.timeoutMs, PROBE_TIMEOUT_MS, "probe execs carry the cap");
+});
+
+test("probeTmuxPanes reads a throwing runner as unknown ({ ok: false }), never throws", () => {
+	// The invariant: a timeout, missing binary, or nonzero exit is NOT evidence of absence.
+	for (const reason of ["timed out", "ENOENT tmux", "exited 1", "killed by SIGTERM"]) {
+		const fake = recordingRunner([new Error(reason)]);
+		assert.deepEqual(probeTmuxPanes({ tmuxSocket: "sock", run: fake.run }), { ok: false }, reason);
+	}
+});
+
+test("probeTmuxPanes reads empty output as an authoritative 'no panes', not unknown", () => {
+	const result = probeTmuxPanes({ run: () => "" });
+	assert.equal(result.ok, true);
+	if (result.ok) assert.equal(result.ids.size, 0);
+});
+
+test("probeTmuxPanes membership is exact: prefixes and extensions do not match", () => {
+	const result = probeTmuxPanes({ run: () => "%12\n%130\n" });
+	assert.equal(result.ok, true);
+	if (!result.ok) return;
+	assert.equal(result.ids.has("%12"), true);
+	assert.equal(result.ids.has("%1"), false, "prefix of %12/%130 must not match");
+	assert.equal(result.ids.has("%12x"), false, "extension of %12 must not match");
+	assert.equal(result.ids.has("%13"), false, "prefix of %130 must not match");
+});
+
+test("isTmuxPaneAlive keeps its exact boolean contract on top of probeTmuxPanes", () => {
+	let called = 0;
+	const counting = (): string => {
+		called += 1;
+		return "%1\n";
+	};
+	assert.equal(isTmuxPaneAlive(null, { run: counting }), false);
+	assert.equal(isTmuxPaneAlive("", { run: counting }), false);
+	assert.equal(called, 0, "empty id must not call tmux");
+	assert.equal(isTmuxPaneAlive("%1", { run: counting }), true);
+	assert.equal(isTmuxPaneAlive("%1", { run: () => "%10\n" }), false, "extension must not match");
+	assert.equal(isTmuxPaneAlive("%1", { run: () => { throw new Error("server gone"); } }), false, "unknown reads as dead, as always");
+});
+
+test("the probe cap rides probe execs only: launch and close execs stay uncapped", () => {
+	const win = recordingRunner(["@1 %5\n"]);
+	const launched = openTmuxWindow({ windowName: "w1", cwd: "/tmp/w", command: "sleep 1" }, win.run);
+	assert.deepEqual(launched, { windowId: "@1", paneId: "%5" });
+	assert.equal(win.calls[0]!.options?.timeoutMs, undefined, "new-window exec must not carry the probe cap");
+
+	const close = recordingRunner(["%5\n"]);
+	assert.equal(
+		closeTmuxPane("%5", { windowId: "@1", rebalance: true, selfPaneId: "%9", tmuxSocket: "s", run: close.run }),
+		true,
+	);
+	const list = close.calls.find((c) => c.args.includes("list-panes"));
+	const kill = close.calls.find((c) => c.args.includes("kill-pane"));
+	const layout = close.calls.find((c) => c.args.includes("select-layout"));
+	assert.ok(list && kill && layout, `expected list-panes, kill-pane and select-layout, got ${JSON.stringify(close.calls)}`);
+	assert.equal(list.options?.timeoutMs, PROBE_TIMEOUT_MS, "the liveness check inside close is a probe and carries the cap");
+	assert.equal(kill.options?.timeoutMs, undefined, "kill-pane is not a probe");
+	assert.equal(layout.options?.timeoutMs, undefined, "select-layout is not a probe");
+});
+
+test("probeTmuxPanes reports every live pane in one exec and drops a killed pane (real private tmux server)", () => {
+	const sock = `coord-probe-${process.pid}-${Date.now()}`;
+	const tmux = (...args: string[]): string =>
+		execFileSync("tmux", ["-L", sock, ...args], { encoding: "utf8" }).trim();
+	try {
+		const p1 = tmux("-f", "/dev/null", "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "p", "sleep 30");
+		const p2 = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "sleep 30");
+		const p3 = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "sleep 30");
+
+		const first = probeTmuxPanes({ tmuxSocket: sock });
+		assert.equal(first.ok, true, "a live private server must answer authoritatively");
+		if (!first.ok) return;
+		assert.equal(first.ids.size, 3);
+		for (const id of [p1, p2, p3]) {
+			assert.ok(first.ids.has(id), `pane ${id} missing from ${JSON.stringify([...first.ids])}`);
+		}
+
+		tmux("kill-pane", "-t", p2);
+		const second = probeTmuxPanes({ tmuxSocket: sock });
+		assert.equal(second.ok, true);
+		if (!second.ok) return;
+		assert.equal(second.ids.size, 2, "second call reports exactly the two survivors");
+		assert.equal(second.ids.has(p2), false, "the killed pane is authoritatively absent");
+		assert.equal(second.ids.has(p1), true);
+		assert.equal(second.ids.has(p3), true);
+		assert.equal(isTmuxPaneAlive(p2, { tmuxSocket: sock }), false);
+		assert.equal(isTmuxPaneAlive(p1, { tmuxSocket: sock }), true);
+	} finally {
+		try {
+			execFileSync("tmux", ["-L", sock, "kill-server"], { stdio: "ignore" });
+		} catch {}
 	}
 });
 

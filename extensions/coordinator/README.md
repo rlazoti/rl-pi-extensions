@@ -95,6 +95,25 @@ coordinator's.
 The rex block id, window id, and session id are stored on the child record (fields
 `tmuxPaneId`, `tmuxWindowId`, `rexSessionId`); split children store no session id on purpose.
 
+## Liveness probes (`probeTmuxPanes`, `probeRexBlocks`)
+
+One exec answers for every child at once. `probeTmuxPanes` runs one
+`tmux list-panes -a -F "#{pane_id}"`; `probeRexBlocks` runs one
+`rex block ls [-s <session>] --json`. Each returns a tri-state `ProbeResult`:
+
+- `{ ok: true; ids }` — the host answered, and exactly these panes/blocks are alive. An id
+  missing from `ids` is authoritatively **absent**. An empty `ids` (rex `{"blocks":[]}`,
+  tmux empty output) is a real "nothing here", not a failure.
+- `{ ok: false }` — **unknown**: the runner threw for any reason (timeout, missing binary,
+  nonzero exit, signal), or the rex reply was not a blocks list (non-JSON, or a document that
+  names no `blocks` array). Unknown is never evidence of absence.
+
+Probe execs are capped at `PROBE_TIMEOUT_MS` (1500 ms) so a wedged server stalls the
+coordinator for 1.5 s, not the runner's 30 s default; launch, close, and git execs keep their
+own timeouts. `isTmuxPaneAlive` / `isRexBlockAlive` answer on top of the primitives and keep
+their old boolean contract — unknown reads as "not alive" there; callers that must tell
+offline apart from unprobed use the probe result directly.
+
 ## Safety and limits
 
 - **Fork safety:** `/fork` and `/clone` copy entries into a session with a new ID. The extension checks `saved.sessionId === currentSessionId`, so forks never inherit a coordinator or child role.

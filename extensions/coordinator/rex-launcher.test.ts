@@ -28,10 +28,13 @@ import {
 	isRexBlockAlive,
 	openRexTarget,
 	parseBlockIds,
+	probeRexBlocks,
 	resolveRexBinary,
 	REX_MACOS_FALLBACK,
+	type CommandRunner,
 	type RexTarget,
 } from "./rex-launcher.ts";
+import { PROBE_TIMEOUT_MS } from "./launcher.ts";
 
 const BLOCK_A = "block:01a2a65f-54f3-771c-b02c-640358dfb213";
 const BLOCK_B = "block:01a2a65f-c624-71ad-8b1b-ad78a50cfdb1";
@@ -460,6 +463,124 @@ test("openRexTarget throws Unexpected-output errors for garbage and missing fiel
 		const target = baseTarget({ mode, targetBlock: mode === "split" ? BLOCK_A : undefined });
 		const { run } = fakeRunner([out, FIXTURE_INSPECT]);
 		assert.throws(() => openRexTarget(target, run), pattern, label);
+	}
+});
+
+// ---------------------------------------------------------------------------
+// probeRexBlocks — tri-state batched liveness, fake-runner table
+// ---------------------------------------------------------------------------
+
+interface RecordedCall {
+	file: string;
+	args: string[];
+	options?: { cwd?: string; timeoutMs?: number };
+}
+
+function recordingRunner(outputs: (string | Error)[]): { run: CommandRunner; calls: RecordedCall[] } {
+	const calls: RecordedCall[] = [];
+	let i = 0;
+	return {
+		calls,
+		run: (file, args, options) => {
+			calls.push({ file, args, options });
+			const out = outputs[Math.min(i, outputs.length - 1)];
+			i += 1;
+			if (out instanceof Error) throw out;
+			return out;
+		},
+	};
+}
+
+test("probeRexBlocks answers for every block from ONE block ls exec, capped at PROBE_TIMEOUT_MS", () => {
+	const fake = recordingRunner([FIXTURE_BLOCK_LS]);
+	const result = probeRexBlocks({ session: SESSION, rexBinary: "rexbin", run: fake.run });
+	assert.equal(result.ok, true);
+	if (result.ok) assert.deepEqual([...result.ids], [BLOCK_A, BLOCK_B]);
+	assert.equal(fake.calls.length, 1, "one exec must answer for all blocks in the session");
+	assert.deepEqual(fake.calls[0], {
+		file: "rexbin",
+		args: ["block", "ls", "-s", SESSION, "--json"],
+		options: { timeoutMs: PROBE_TIMEOUT_MS },
+	});
+
+	// Inside rex (no session): the -s flag drops, the cap stays.
+	const inside = recordingRunner([FIXTURE_BLOCK_LS]);
+	assert.equal(probeRexBlocks({ rexBinary: "rexbin", run: inside.run }).ok, true);
+	assert.deepEqual(inside.calls[0]!.args, ["block", "ls", "--json"]);
+	assert.equal(inside.calls[0]!.options?.timeoutMs, 1500, "probe cap literal is pinned too; changing it must be deliberate");
+});
+
+test("probeRexBlocks reads a throwing runner as unknown ({ ok: false }), never throws", () => {
+	// The invariant: a timeout or CLI failure is NOT evidence of absence.
+	for (const reason of ["ETIMEDOUT", "ENOENT rex", "rex exited 2", "killed by SIGKILL"]) {
+		const fake = recordingRunner([new Error(reason)]);
+		assert.deepEqual(probeRexBlocks({ session: SESSION, rexBinary: "rexbin", run: fake.run }), { ok: false }, reason);
+	}
+});
+
+test("probeRexBlocks reads replies that are not a blocks list as unknown", () => {
+	// "{}" names no blocks array, so it is no answer about blocks — unknown,
+	// not an authoritative "nothing here".
+	for (const junk of [
+		"",
+		"   ",
+		"not json",
+		"{",
+		"null",
+		"5",
+		'"a string"',
+		"{}",
+		'{"blocks":"nope"}',
+		'{"blocks":null}',
+		'{"blocks":{}}',
+		'{"block_id":"block:loose"}',
+	]) {
+		assert.deepEqual(
+			probeRexBlocks({ session: SESSION, rexBinary: "rexbin", run: () => junk }),
+			{ ok: false },
+			JSON.stringify(junk),
+		);
+	}
+});
+
+test("probeRexBlocks reads an EMPTY blocks list as an authoritative 'nothing here'", () => {
+	// This is the whole point of the tri-state: empty means absent, not unknown.
+	for (const empty of ['{"blocks":[]}', "[]"]) {
+		const result = probeRexBlocks({ session: SESSION, rexBinary: "rexbin", run: () => empty });
+		assert.equal(result.ok, true, empty);
+		if (result.ok) assert.equal(result.ids.size, 0, empty);
+	}
+});
+
+test("probeRexBlocks membership is exact: prefixes and extensions do not match", () => {
+	const result = probeRexBlocks({ session: SESSION, rexBinary: "rexbin", run: () => FIXTURE_BLOCK_LS });
+	assert.equal(result.ok, true);
+	if (!result.ok) return;
+	assert.equal(result.ids.has(BLOCK_A), true);
+	assert.equal(result.ids.has(BLOCK_A.slice(0, BLOCK_A.length - 1)), false, "prefix must not match");
+	assert.equal(result.ids.has(`${BLOCK_A}extra`), false, "extension must not match");
+});
+
+test("isRexBlockAlive maps the tri-state onto its old boolean contract", () => {
+	// unknown → false, alive → true, authoritative-empty → false.
+	assert.equal(isRexBlockAlive(BLOCK_A, { rexBinary: "rexbin", run: () => '{"blocks":[]}' }), false);
+	assert.equal(isRexBlockAlive(BLOCK_A, { rexBinary: "rexbin", run: () => "not json" }), false);
+	assert.equal(isRexBlockAlive(BLOCK_A, { rexBinary: "rexbin", run: () => { throw new Error("timeout"); } }), false);
+	assert.equal(isRexBlockAlive(BLOCK_A, { rexBinary: "rexbin", run: () => FIXTURE_BLOCK_LS }), true);
+});
+
+test("rex launch and close execs never carry the probe cap", () => {
+	const opened = recordingRunner([FIXTURE_NEW]);
+	openRexTarget(baseTarget({ mode: "window" }), opened.run);
+	for (const call of opened.calls) {
+		assert.equal(call.options?.timeoutMs, undefined, `launch exec carried the probe cap: ${JSON.stringify(call.args)}`);
+	}
+	const block = recordingRunner([""]);
+	assert.equal(closeRexBlock(BLOCK_A, { sessionId: SESSION, rexBinary: "rexbin", run: block.run }), true);
+	const session = recordingRunner([""]);
+	assert.equal(closeRexSession(SESSION, { rexBinary: "rexbin", run: session.run }), true);
+	for (const call of [...block.calls, ...session.calls]) {
+		assert.equal(call.options?.timeoutMs, undefined, `close exec carried the probe cap: ${JSON.stringify(call.args)}`);
 	}
 });
 

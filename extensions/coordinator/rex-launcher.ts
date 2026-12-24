@@ -33,7 +33,8 @@ import { execFileSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import type { CommandRunner } from "./launcher.js";
+import type { CommandRunner, ProbeResult } from "./launcher.js";
+import { PROBE_TIMEOUT_MS } from "./launcher.js";
 
 export type { CommandRunner } from "./launcher.js";
 
@@ -235,6 +236,22 @@ function inspectRexBlock(
 	}
 }
 
+/** Extract ids from a blocks list: entries as objects with `block_id`/`id`, or plain strings. */
+function idsFromEntries(entries: unknown[]): string[] {
+	const ids: string[] = [];
+	for (const entry of entries) {
+		if (typeof entry === "string") {
+			if (entry.trim()) ids.push(entry);
+			continue;
+		}
+		if (isRecord(entry)) {
+			const id = typeof entry.block_id === "string" ? entry.block_id : typeof entry.id === "string" ? entry.id : "";
+			if (id.trim()) ids.push(id);
+		}
+	}
+	return ids;
+}
+
 /**
  * Tolerant read of `rex block ls --json`: the ids out of `{ "blocks": [...] }`.
  * Entries are accepted as objects with `block_id` (measured shape) or `id`, or
@@ -254,33 +271,43 @@ export function parseBlockIds(json: string): string[] {
 		: isRecord(parsed) && Array.isArray(parsed.blocks)
 			? parsed.blocks
 			: [];
-
-	const ids: string[] = [];
-	for (const entry of entries) {
-		if (typeof entry === "string") {
-			if (entry.trim()) ids.push(entry);
-			continue;
-		}
-		if (isRecord(entry)) {
-			const id = typeof entry.block_id === "string" ? entry.block_id : typeof entry.id === "string" ? entry.id : "";
-			if (id.trim()) ids.push(id);
-		}
-	}
-	return ids;
+	return idsFromEntries(entries);
 }
 
 /**
- * True when the exact id appears in `rex block ls [-s <session>] --json`.
- * Membership is exact: a prefix or an extension of the id does not match.
- * Outside a rex pane `-s <session>` is required (the CLI exits 2 without it),
- * so callers that are not inside rex must pass `session`. Any CLI failure
- * reads as "not alive".
+ * Strict sibling of {@link parseBlockIds} for the tri-state probe: it keeps
+ * the difference between "the server answered with a blocks list" and "the
+ * reply is no answer". A JSON array (tolerated list shape) or an object with
+ * an array `blocks` — empty or not — is an answer, so an empty list is an
+ * authoritative "nothing here". Non-JSON, and any other document (a bare
+ * scalar, an object naming no list), return null = unknown. Junk entries
+ * inside a real list are dropped by the shared entry extraction, as always.
  */
-export function isRexBlockAlive(
-	blockId: string | null | undefined,
+function parseBlockListAnswer(json: string): string[] | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(json);
+	} catch {
+		return null;
+	}
+	if (Array.isArray(parsed)) return idsFromEntries(parsed);
+	if (isRecord(parsed) && Array.isArray(parsed.blocks)) return idsFromEntries(parsed.blocks);
+	return null;
+}
+
+/**
+ * One `rex block ls [-s <session>] --json` exec answers for every block in
+ * the session at once, capped at {@link PROBE_TIMEOUT_MS}. Tri-state:
+ * a runner that throws, or a reply that is not a blocks list, is
+ * `{ ok: false }` (unknown); a valid blocks list — even `{"blocks":[]}` — is
+ * `{ ok: true; ids }`, and an id missing from `ids` is authoritatively
+ * absent. Membership is exact: a prefix or an extension of an id does not
+ * match. Outside a rex pane `-s <session>` is required (the CLI exits 2
+ * without it), so callers that are not inside rex must pass `session`.
+ */
+export function probeRexBlocks(
 	options: { session?: string; rexBinary?: string; run?: CommandRunner } = {},
-): boolean {
-	if (!blockId) return false;
+): ProbeResult {
 	const run = options.run ?? defaultRexRunner;
 	const binary = options.rexBinary || resolveRexBinary("");
 	const args = ["block", "ls"];
@@ -288,11 +315,31 @@ export function isRexBlockAlive(
 		args.push("-s", options.session);
 	}
 	args.push("--json");
+	let out: string;
 	try {
-		return parseBlockIds(run(binary, args)).includes(blockId);
+		out = run(binary, args, { timeoutMs: PROBE_TIMEOUT_MS });
 	} catch {
-		return false;
+		return { ok: false };
 	}
+	const ids = parseBlockListAnswer(out);
+	return ids === null ? { ok: false } : { ok: true, ids: new Set(ids) };
+}
+
+/**
+ * True when the exact id appears in `rex block ls [-s <session>] --json`.
+ * Membership is exact: a prefix or an extension of the id does not match.
+ * Outside a rex pane `-s <session>` is required (the CLI exits 2 without it),
+ * so callers that are not inside rex must pass `session`. Any failure to get
+ * an authoritative answer reads as "not alive", exactly as before this
+ * primitive existed.
+ */
+export function isRexBlockAlive(
+	blockId: string | null | undefined,
+	options: { session?: string; rexBinary?: string; run?: CommandRunner } = {},
+): boolean {
+	if (!blockId) return false;
+	const result = probeRexBlocks(options);
+	return result.ok && result.ids.has(blockId);
 }
 
 /**

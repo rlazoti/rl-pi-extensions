@@ -39,6 +39,26 @@ export const defaultCommandRunner: CommandRunner = (file, args, options) =>
 		stdio: ["ignore", "pipe", "pipe"],
 	}).trim();
 
+/**
+ * Hard cap for a single liveness-probe exec (`tmux list-panes`, `rex block ls`).
+ * A wedged server must stall the coordinator for at most this many
+ * milliseconds, not the runner's 30 000 ms default. Launch, close, and git
+ * execs keep their own timeouts; the cap rides on probe calls only.
+ */
+export const PROBE_TIMEOUT_MS = 1500;
+
+/**
+ * Tri-state answer from one batched liveness probe, shared by both backends
+ * (`probeTmuxPanes` in this file, `probeRexBlocks` in rex-launcher.ts).
+ *
+ * - `{ ok: true; ids }` — the host answered authoritatively and exactly these
+ *   pane/block ids are alive. An id missing from `ids` is *absent*.
+ * - `{ ok: false }` — no answer: the runner threw for any reason (timeout,
+ *   missing binary, nonzero exit, signal) or, for rex, the reply was not a
+ *   parseable blocks list. This is *unknown* — never evidence of absence.
+ */
+export type ProbeResult = { ok: true; ids: Set<string> } | { ok: false };
+
 export function isInsideTmux(env: NodeJS.ProcessEnv = process.env): boolean {
 	return Boolean(env.TMUX && env.TMUX.trim().length > 0);
 }
@@ -272,22 +292,43 @@ export function openTmuxTarget(
 	return openTmuxSplitPane(params, run);
 }
 
+/**
+ * One `tmux list-panes -a -F "#{pane_id}"` exec answers for every pane at
+ * once, capped at {@link PROBE_TIMEOUT_MS}. A runner that throws for any
+ * reason yields `{ ok: false }` (unknown); returned text always parses to a
+ * set (empty output is an authoritative "no panes"). Membership in `ids` is
+ * exact: a prefix or an extension of an id does not match.
+ */
+export function probeTmuxPanes(
+	options: { tmuxSocket?: string; run?: CommandRunner } = {},
+): ProbeResult {
+	const run = options.run ?? defaultCommandRunner;
+	const baseArgs = options.tmuxSocket ? ["-L", options.tmuxSocket] : [];
+	try {
+		const out = run("tmux", [...baseArgs, "list-panes", "-a", "-F", "#{pane_id}"], {
+			timeoutMs: PROBE_TIMEOUT_MS,
+		});
+		return {
+			ok: true,
+			ids: new Set(
+				out
+					.split("\n")
+					.map((l) => l.trim())
+					.filter(Boolean),
+			),
+		};
+	} catch {
+		return { ok: false };
+	}
+}
+
 export function isTmuxPaneAlive(
 	paneId: string | null | undefined,
 	options: { tmuxSocket?: string; run?: CommandRunner } = {},
 ): boolean {
 	if (!paneId) return false;
-	const run = options.run ?? defaultCommandRunner;
-	const baseArgs = options.tmuxSocket ? ["-L", options.tmuxSocket] : [];
-	try {
-		const out = run("tmux", [...baseArgs, "list-panes", "-a", "-F", "#{pane_id}"]);
-		return out
-			.split("\n")
-			.map((l) => l.trim())
-			.includes(paneId);
-	} catch {
-		return false;
-	}
+	const result = probeTmuxPanes(options);
+	return result.ok && result.ids.has(paneId);
 }
 
 export function closeTmuxPane(
