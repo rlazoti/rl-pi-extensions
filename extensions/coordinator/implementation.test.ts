@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,8 +10,12 @@ import coordinatorExtension, {
 	COORD_ROLE_ENTRY_TYPE,
 	setAgentDirForTesting,
 	setLauncherForTesting,
+	setRexLauncherForTesting,
+	setTerminalEnvForTesting,
 } from "./implementation.ts";
-import { listPendingMail, readProjectState } from "./store.ts";
+import { SETTING_ROWS } from "./panel.ts";
+import { buildFreshChildCommand, buildReopenChildCommand } from "./launcher.ts";
+import { listPendingMail, mutateProjectState, readProjectState } from "./store.ts";
 
 interface FakeSession {
 	sessionId: string;
@@ -176,6 +180,8 @@ function setupTempEnv(): { root: string; agentDir: string; baseDir: string; clea
 	delete process.env.PI_COORD_PROJECT_NAME;
 	delete process.env.PI_COORD_CHILD;
 	setAgentDirForTesting(agentDir);
+	// Neither host set: "auto" resolves to tmux regardless of the dev machine's env.
+	setTerminalEnvForTesting({});
 
 	return {
 		root,
@@ -183,6 +189,8 @@ function setupTempEnv(): { root: string; agentDir: string; baseDir: string; clea
 		baseDir,
 		cleanup: () => {
 			setLauncherForTesting(null);
+			setRexLauncherForTesting(null);
+			setTerminalEnvForTesting(null);
 			setAgentDirForTesting(null);
 			if (savedCoordDir === undefined) delete process.env.PI_COORDINATOR_DIR;
 			else process.env.PI_COORDINATOR_DIR = savedCoordDir;
@@ -200,6 +208,15 @@ function setupTempEnv(): { root: string; agentDir: string; baseDir: string; clea
 }
 
 const SHA_1 = "1111111111111111111111111111111111111111";
+
+/** Move the Settings cursor with j until a row's key is focused; fail loudly if absent. */
+function walkToSetting(comp: { selectedSettingKey: string; handleInput: (data: string) => void }, key: string): void {
+	for (let i = 0; i < SETTING_ROWS.length + 1; i++) {
+		if (comp.selectedSettingKey === key) return;
+		comp.handleInput("j");
+	}
+	throw new Error(`Settings row "${key}" not reachable by walking down from the cursor`);
+}
 
 test("full Phase 1 flow: init, start 4 children (max 3 running -> 4th queued), report frees slot and promotes 4th, send correction", async () => {
 	const env = setupTempEnv();
@@ -1232,11 +1249,13 @@ test("/coord popup in non-coordinator session initializes project via input and 
 				// First open: non-coordinator -> press 'i' to trigger init
 				comp.handleInput("i");
 			} else if (customCalls === 2) {
-				// Reopened after init -> switch to Settings tab, toggle launchMode, move to guardedCommands, press Enter
+				// Reopened after init -> Settings tab. Navigate by setting key, never by fixed row
+				// index: adding "Terminal backend" shifted every row below it once.
 				comp.handleInput("\t");
+				walkToSetting(comp, "launchMode");
 				comp.handleInput(" ");
 				setTimeout(() => {
-					for (let i = 0; i < 5; i++) comp.handleInput("j");
+					walkToSetting(comp, "guardedCommands");
 					comp.handleInput("\r");
 				}, 15);
 			} else if (customCalls === 3) {
@@ -1262,5 +1281,347 @@ test("/coord popup in non-coordinator session initializes project via input and 
 	} finally {
 		await session.emit("session_shutdown");
 		env.cleanup();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// Terminal backend wiring: the rex ops, the config/env matrix, record-field
+// storage, close routing, the D3 split fallback, and the tmux regression pin
+// (tmux-only users must keep sending the base commit's launcher parameters).
+// ---------------------------------------------------------------------------
+
+interface BackendHarness {
+	env: ReturnType<typeof setupTempEnv>;
+	tmuxOpens: Array<Record<string, unknown>>;
+	tmuxCloseArgs: Array<{ paneId: string | null; options: Record<string, unknown> | undefined }>;
+	rexOpens: Array<Record<string, unknown>>;
+	rexAliveChecks: Array<{ blockId: string | null; session?: string; rexBinary?: string }>;
+	rexCloseBlocks: Array<{ blockId: string | null; options?: Record<string, unknown> }>;
+	rexCloseSessions: Array<{ sessionId: string }>;
+	liveBlocks: Set<string>;
+}
+
+/**
+ * Temp env + fake tmux ops + fake rex ops + pinned terminal env.
+ * The fakes record what the wiring hands the launcher modules; the real
+ * launcher.ts / rex-launcher.ts argv builders are tested in their own files.
+ */
+function setupBackendCase(cfg: {
+	terminal?: "auto" | "tmux" | "rex";
+	launchMode?: "split" | "window";
+	rexBinary?: string;
+	terminalEnv: { TMUX?: string; REX_BLOCK?: string };
+}): BackendHarness {
+	const env = setupTempEnv();
+	const h: BackendHarness = {
+		env,
+		tmuxOpens: [],
+		tmuxCloseArgs: [],
+		rexOpens: [],
+		rexAliveChecks: [],
+		rexCloseBlocks: [],
+		rexCloseSessions: [],
+		liveBlocks: new Set(),
+	};
+	if (cfg.terminal || cfg.launchMode || cfg.rexBinary !== undefined) {
+		mkdirSync(env.agentDir, { recursive: true });
+		writeFileSync(
+			join(env.agentDir, "coordinator.json"),
+			JSON.stringify({
+				...(cfg.terminal ? { terminal: cfg.terminal } : {}),
+				...(cfg.launchMode ? { launchMode: cfg.launchMode } : {}),
+				...(cfg.rexBinary !== undefined ? { rexBinary: cfg.rexBinary } : {}),
+			}),
+			"utf8",
+		);
+	}
+	setTerminalEnvForTesting(cfg.terminalEnv);
+
+	const livePanes = new Set<string>();
+	let nextPane = 1;
+	setLauncherForTesting({
+		isInsideTmux: () => Boolean(cfg.terminalEnv.TMUX),
+		prepareWorktree: (params) => ({
+			ok: true,
+			worktreePath: params.worktreePath,
+			headSha: params.baseSha.toLowerCase(),
+			created: false,
+		}),
+		openTmuxTarget: (params) => {
+			h.tmuxOpens.push({ ...params });
+			const paneId = `%${nextPane++}`;
+			const windowId = `@${nextPane}`;
+			livePanes.add(paneId);
+			return { windowId, paneId };
+		},
+		isTmuxPaneAlive: (paneId) => Boolean(paneId && livePanes.has(paneId)),
+		closeTmuxPane: (paneId, options) => {
+			h.tmuxCloseArgs.push({ paneId: paneId ?? null, options: options ? { ...options } : undefined });
+			return Boolean(paneId && livePanes.delete(paneId));
+		},
+	});
+	setRexLauncherForTesting({
+		isInsideRex: () => Boolean(cfg.terminalEnv.REX_BLOCK),
+		openRexTarget: (params) => {
+			h.rexOpens.push({ ...params });
+			const n = h.rexOpens.length;
+			const blockId = `block:fake-${n}`;
+			h.liveBlocks.add(blockId);
+			// Split blocks live in the coordinator's own session: if the wiring ever
+			// stored this id, a later teardown would `rex kill` the coordinator.
+			return params.mode === "window"
+				? { sessionId: `session:fake-${n}`, windowId: `window:fake-${n}`, blockId }
+				: { sessionId: "session:coordinator-own", windowId: "window:coordinator", blockId };
+		},
+		isRexBlockAlive: (blockId, options) => {
+			h.rexAliveChecks.push({
+				blockId: blockId ?? null,
+				session: options?.session,
+				rexBinary: options?.rexBinary,
+			});
+			return Boolean(blockId && h.liveBlocks.has(blockId));
+		},
+		closeRexBlock: (blockId, options) => {
+			h.rexCloseBlocks.push({ blockId: blockId ?? null, ...(options ? { options: { ...options } } : {}) });
+			return Boolean(blockId && h.liveBlocks.delete(blockId));
+		},
+		closeRexSession: (sessionId) => {
+			h.rexCloseSessions.push({ sessionId: String(sessionId) });
+			return true;
+		},
+	});
+	return h;
+}
+
+async function startOneChild(coord: FakeSession, root: string, name = "w1") {
+	return await coord.callTool("child_start", {
+		name,
+		handoff_path: join(root, "handoff.md"),
+		worktree_path: join(root, `wt-${name}`),
+		base_sha: SHA_1,
+	});
+}
+
+test("terminal backend matrix: config + env pick the rex or tmux backend; no host refuses naming both", async () => {
+	const cases = [
+		{ name: "auto + TMUX -> tmux", terminalEnv: { TMUX: "/tmp/tmux-501/sock" }, expect: "tmux" as const },
+		{ name: "auto + REX_BLOCK -> rex", terminalEnv: { REX_BLOCK: "block:coord" }, expect: "rex" as const },
+		{
+			name: "auto + both -> tmux (pane the session lives in)",
+			terminalEnv: { TMUX: "/tmp/tmux-501/sock", REX_BLOCK: "block:coord" },
+			expect: "tmux" as const,
+		},
+		{
+			name: "explicit rex wins over a tmux pane",
+			terminal: "rex" as const,
+			terminalEnv: { TMUX: "/tmp/tmux-501/sock" },
+			expect: "rex" as const,
+		},
+		{
+			name: "explicit tmux wins inside a rex pane",
+			terminal: "tmux" as const,
+			terminalEnv: { REX_BLOCK: "block:coord" },
+			expect: "tmux" as const,
+		},
+		{ name: "auto + neither -> refuse", terminalEnv: {}, expect: "refuse" as const },
+	];
+
+	for (const c of cases) {
+		const h = setupBackendCase({ terminal: c.terminal, launchMode: "window", terminalEnv: c.terminalEnv });
+		const coord = createFakePi({ sessionId: `sess-${c.name.replace(/\W+/g, "-")}`, cwd: h.env.root });
+		try {
+			await coord.emit("session_start");
+			await coord.runCommand("coord", "init matrix");
+			const res = await startOneChild(coord, h.env.root);
+			const txt = res.content[0].text as string;
+
+			if (c.expect === "refuse") {
+				assert.match(txt, /tmux/, c.name);
+				assert.match(txt, /rex/, c.name);
+				assert.equal(h.tmuxOpens.length, 0, c.name);
+				assert.equal(h.rexOpens.length, 0, c.name);
+				// /coord open refuses the same way, naming both hosts.
+				await coord.runCommand("coord", "open w1");
+				const openNote = coord.notifications.find((n) => n.message.includes("/coord open"));
+				assert.ok(openNote && openNote.message.includes("tmux") && openNote.message.includes("rex"), c.name);
+			} else if (c.expect === "tmux") {
+				assert.equal(h.tmuxOpens.length, 1, c.name);
+				assert.equal(h.rexOpens.length, 0, c.name);
+			} else {
+				assert.equal(h.rexOpens.length, 1, c.name);
+				assert.equal(h.tmuxOpens.length, 0, c.name);
+			}
+		} finally {
+			await coord.emit("session_shutdown");
+			h.env.cleanup();
+		}
+	}
+});
+
+test("rex window launch: block/window/session ids land in the record, PI_COORD_* ride the env map", async () => {
+	const h = setupBackendCase({
+		terminal: "rex",
+		launchMode: "window",
+		rexBinary: "rex-test-bin",
+		terminalEnv: { REX_BLOCK: "block:coord" },
+	});
+	const coord = createFakePi({ sessionId: "sess-rex-win", cwd: h.env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init rexproj");
+		const wt = join(h.env.root, "wt-w1");
+		const res = await startOneChild(coord, h.env.root);
+		assert.match(res.content[0].text, /Started child "w1" in rex block block:fake-1\./);
+
+		assert.equal(h.rexOpens.length, 1);
+		const p = h.rexOpens[0]!;
+		assert.equal(p.mode, "window");
+		assert.equal(p.windowName, "rexproj:w1");
+		assert.equal(p.cwd, wt);
+		assert.equal(p.rexBinary, "rex-test-bin");
+		assert.equal(p.targetBlock, undefined);
+		assert.deepEqual(p.env, {
+			PI_COORD_ROLE: "child",
+			PI_COORD_PROJECT: join(h.env.baseDir, "rexproj"),
+			PI_COORD_PROJECT_NAME: "rexproj",
+			PI_COORD_CHILD: "w1",
+		});
+		// The command is the shared buildFreshChildCommand string (env -u hygiene intact).
+		const cmd = p.command as string;
+		assert.ok(cmd.includes("'PI_COORD_CHILD=w1'"), cmd);
+		assert.ok(cmd.startsWith("'env' '-u'"), cmd);
+
+		const rec = readProjectState(join(h.env.baseDir, "rexproj"))!.children.w1!;
+		assert.equal(rec.tmuxPaneId, "block:fake-1");
+		assert.equal(rec.tmuxWindowId, "window:fake-1");
+		assert.equal(rec.rexSessionId, "session:fake-1");
+	} finally {
+		await coord.emit("session_shutdown");
+		h.env.cleanup();
+	}
+});
+
+test("rex split launch anchors on the coordinator block, stores no session id, and closes by block", async () => {
+	const h = setupBackendCase({ terminal: "auto", launchMode: "split", rexBinary: "rex-test-bin", terminalEnv: { REX_BLOCK: "block:coord" } });
+	const coord = createFakePi({ sessionId: "sess-rex-split", cwd: h.env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init splitproj");
+		await startOneChild(coord, h.env.root);
+
+		assert.equal(h.rexOpens.length, 1);
+		const p = h.rexOpens[0]!;
+		assert.equal(p.mode, "split");
+		assert.equal(p.targetBlock, "block:coord");
+		assert.equal(p.rexBinary, "rex-test-bin");
+		// Inside a Rex pane there is no fallback: no window-degradation warning.
+		assert.equal(coord.notifications.find((n) => n.message.includes("new rex window")), undefined);
+
+		const rec = readProjectState(join(h.env.baseDir, "splitproj"))!.children.w1!;
+		assert.equal(rec.tmuxPaneId, "block:fake-1");
+		// The split block lives in the COORDINATOR's session (fake returns its id here).
+		// Storing it would let teardown kill the coordinator, so it must stay unset.
+		assert.equal(rec.rexSessionId, undefined);
+
+		await coord.runCommand("coord", "close w1");
+		// Close names the rex block in the confirmation and routes to block close.
+		const confirm = coord.confirmPrompts.find((c) => c.title.includes('Close running child "w1"'));
+		assert.ok(confirm && confirm.message.includes("rex block block:fake-1"), JSON.stringify(coord.confirmPrompts));
+		assert.deepEqual(h.rexCloseBlocks.map((c) => c.blockId), ["block:fake-1"]);
+		assert.equal(h.rexCloseBlocks[0]!.options?.rexBinary, "rex-test-bin");
+		assert.equal(h.rexCloseSessions.length, 0, "split children must never trigger a session kill");
+		// The liveness check carries the resolved binary (no session anchor to pass).
+		const alive = h.rexAliveChecks.find((c) => c.blockId === "block:fake-1");
+		assert.ok(alive && alive.rexBinary === "rex-test-bin", JSON.stringify(h.rexAliveChecks));
+
+		const closed = readProjectState(join(h.env.baseDir, "splitproj"))!.children.w1!;
+		assert.equal(closed.status, "closed");
+		assert.equal(closed.tmuxPaneId, null);
+		assert.equal(closed.tmuxWindowId, null);
+		assert.equal(closed.rexSessionId, undefined);
+	} finally {
+		await coord.emit("session_shutdown");
+		h.env.cleanup();
+	}
+});
+
+test("rex split without REX_BLOCK degrades to one window launch with a warning (D3); close uses session kill", async () => {
+	const h = setupBackendCase({ terminal: "rex", launchMode: "split", terminalEnv: { TMUX: "/tmp/tmux-501/sock" } });
+	const coord = createFakePi({ sessionId: "sess-rex-d3", cwd: h.env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init d3proj");
+		await startOneChild(coord, h.env.root);
+
+		assert.equal(h.rexOpens.length, 1);
+		// Never anchor on someone else's focused block; degrade to a window launch.
+		assert.equal(h.rexOpens[0]!.mode, "window");
+		assert.equal(h.rexOpens[0]!.targetBlock, undefined);
+		const warn = coord.notifications.find((n) => n.level === "warning" && n.message.includes("new rex window"));
+		assert.ok(warn && warn.message.includes("d3proj:w1"), JSON.stringify(coord.notifications));
+
+		const rec = readProjectState(join(h.env.baseDir, "d3proj"))!.children.w1!;
+		assert.equal(rec.rexSessionId, "session:fake-1");
+
+		await coord.runCommand("coord", "close w1");
+		// The degraded launch is a real window child: teardown kills its own session.
+		assert.deepEqual(h.rexCloseSessions.map((c) => c.sessionId), ["session:fake-1"]);
+		assert.equal(h.rexCloseBlocks.length, 0);
+	} finally {
+		await coord.emit("session_shutdown");
+		h.env.cleanup();
+	}
+});
+
+test("tmux regression pin: TMUX + auto hand the launcher exactly the base-commit params (open, close, reopen)", async () => {
+	// No coordinator.json: defaults (terminal auto, launchMode split).
+	const h = setupBackendCase({ terminalEnv: { TMUX: "/tmp/tmux-501/sock" } });
+	const coord = createFakePi({ sessionId: "sess-pin", cwd: h.env.root });
+	const projDir = join(h.env.baseDir, "pinproj");
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init pinproj");
+		const wt = join(h.env.root, "wt-w1");
+		await startOneChild(coord, h.env.root);
+
+		assert.equal(h.tmuxOpens.length, 1);
+		const open = h.tmuxOpens[0]!;
+		// The base-commit call site sends exactly these five keys — no env leak, no extras.
+		assert.deepEqual(Object.keys(open).sort(), ["command", "cwd", "mode", "targetPane", "windowName"]);
+		assert.equal(open.mode, "split");
+		assert.equal(open.windowName, "pinproj:w1");
+		assert.equal(open.cwd, wt);
+		assert.equal(open.targetPane, process.env.TMUX_PANE);
+		// Byte-identical buildFreshChildCommand output; only the kickoff prompt tail varies.
+		const probe = buildFreshChildCommand({
+			projectName: "pinproj",
+			projectDir: projDir,
+			childName: "w1",
+			sessionName: "pinproj:w1",
+			initialPrompt: "SENTINEL",
+		});
+		const prefix = probe.slice(0, probe.indexOf("'SENTINEL'"));
+		assert.ok((open.command as string).startsWith(prefix), open.command as string);
+
+		await coord.runCommand("coord", "close w1");
+		// closeTmuxPane receives the base options object only: { windowId, rebalance }.
+		assert.deepEqual(h.tmuxCloseArgs, [{ paneId: "%1", options: { windowId: "@2", rebalance: true } }]);
+		const closedNote = coord.notifications.find((n) => n.message.includes("tmux pane(s)"));
+		assert.ok(closedNote && closedNote.message.includes("Closed 1 tmux pane(s)."), JSON.stringify(coord.notifications));
+
+		// Reopen: the command is the byte-identical buildReopenChildCommand output.
+		const sessFile = join(h.env.root, "sess.jsonl");
+		writeFileSync(sessFile, "{}\n", "utf8");
+		mutateProjectState(projDir, "pinproj", (s) => {
+			s.children.w1!.sessionFile = sessFile;
+			return { state: s, result: undefined };
+		});
+		await coord.runCommand("coord", "open w1");
+		assert.equal(h.tmuxOpens.length, 2);
+		assert.equal(h.tmuxOpens[1]!.command, buildReopenChildCommand({ sessionFile: sessFile }));
+		assert.equal(h.tmuxOpens[1]!.mode, "split");
+	} finally {
+		await coord.emit("session_shutdown");
+		h.env.cleanup();
 	}
 });

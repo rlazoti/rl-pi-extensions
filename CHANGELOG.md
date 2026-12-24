@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **coordinator:** Children now run on Rex as well as tmux. `terminal` (`"auto"` default: a non-empty `TMUX` picks tmux even inside Rex, else a non-empty `REX_BLOCK` picks rex; `"tmux"`/`"rex"` force one) chooses the backend per launch, and `/coord settings` edits it together with `rexBinary`. `launchMode` maps onto rex: `"window"` runs `rex new <project>:<child>` (the child owns a session; close `rex kill`s it), `"split"` runs `rex run -b $REX_BLOCK --split=right --focus=false` (a block beside the coordinator's own, torn down by block close only — it shares the coordinator's session, so a session kill would take the coordinator with it). The child role travels as sorted `--env PI_COORD_*=…` flags over a launch command that keeps the tmux path's `env -u` hygiene string unchanged. Without a host, launches refuse and name both. Limits: no layout rebalance on rex, `--env` values persist with rex terminals across app restore, and a forced-rex `split` without `REX_BLOCK` degrades to one window launch with a warning instead of anchoring on a block that is not the coordinator's. The tmux path is byte-identical to before, pinned by a regression test; 100 coordinator tests.
 - **token-speed:** Provider output counts are preferred by default, with local estimation as fallback.
 
 ### Fixed

@@ -1,6 +1,6 @@
 # coordinator
 
-Project coordinator extension for Pi inside tmux. Removes manual copy-paste between a coordinator session and its child sessions while keeping you in control of scope and remote writes.
+Project coordinator extension for Pi inside tmux or Rex. Removes manual copy-paste between a coordinator session and its child sessions while keeping you in control of scope and remote writes.
 
 Project files live in `~/.pi/coordinator/<project>/` so multiple coordinators can run at once from the same working directory without crossing mailboxes.
 
@@ -13,7 +13,7 @@ Project files live in `~/.pi/coordinator/<project>/` so multiple coordinators ca
 | `/coord init <name>` | Creates or attaches `~/.pi/coordinator/<name>/` and makes this session its coordinator. Asks before replacing another coordinator. |
 | `/coord list` | Shows all children (running, waiting, queued, offline, closed), rounds, worktree, and waiting mail, without starting a model turn. |
 | `/coord open <name>` | Reopens an offline or closed child (split pane or new window per `launchMode`) with `pi --session <file>` and restores its role. Asks before reopening a closed child, and offers a fresh start if Pi closed before turn 1 wrote a session file. |
-| `/coord close <name...>` / `/coord close --all` | Ends one or more children, closes their tmux pane(s), rebalances the split layout, frees their slots, and removes coordinator-created worktrees that are clean with no unpushed or unmerged detached commits (asks before force-removing dirty or unmerged ones; never deletes external worktrees you created yourself, `read_only` worktrees, or primary repo checkouts). Keeps session `.jsonl` files and STATE/REPORT files. |
+| `/coord close <name...>` / `/coord close --all` | Ends one or more children, closes their tmux panes or rex blocks/sessions (tmux layouts rebalance; rex has no layout command), frees their slots, and removes coordinator-created worktrees that are clean with no unpushed or unmerged detached commits (asks before force-removing dirty or unmerged ones; never deletes external worktrees you created yourself, `read_only` worktrees, or primary repo checkouts). Keeps session `.jsonl` files and STATE/REPORT files. |
 | `/coord cleanup` | Sweeps worktrees of already-closed children using the same safety rules (useful after integrating detached child commits or merging a PR). |
 | `/coord pause` / `/coord resume` | Stops or restarts delivery and queue promotion for the project. |
 | `/coord rounds <name> <n>` | Sets the child's correction round budget (1 to 20). |
@@ -36,18 +36,49 @@ Project files live in `~/.pi/coordinator/<project>/` so multiple coordinators ca
 | `maxRunningChildren` | `3` | Maximum children working at the same time per project |
 | `correctionRounds` | `3` | Default correction round budget per child |
 | `maxAutomaticMessages` | `10` | Total automatic message cap per child |
-| `launchMode` | `"split"` | `"split"` opens children as panes in the coordinator window (`main-vertical` layout, keeping one workstream per window); `"window"` opens each child in a detached tmux window |
+| `launchMode` | `"split"` | `"split"` opens children as panes in the coordinator window (`main-vertical` layout, keeping one workstream per window); `"window"` opens each child in a detached tmux window or a fresh rex session |
+| `terminal` | `"auto"` | Which terminal runs children: `"auto"` follows the coordinator's own host (`TMUX` wins, else `REX_BLOCK`); `"tmux"` or `"rex"` forces one. No host means launches refuse, naming both |
+| `rexBinary` | `""` (PATH lookup) | Path to the `rex` CLI when it is not on `PATH` (macOS app-bundle fallback applies) |
 | `baseDir` | `~/.pi/coordinator` | Base folder for projects (`PI_COORDINATOR_DIR` overrides) |
 | `guardedCommands` | `git push`, `gh pr` writes, `gh issue` writes | Full list of CLI command prefixes that require user confirmation before running. Edit via `/coord settings` to add your own CLIs, remove defaults, or clear the list (`[]`) to turn the guard off |
 
 Invalid values fall back to defaults with a warning.
+
+## Terminal backends (`terminal`)
+
+`auto` reads the coordinator's own environment. A non-empty `TMUX` picks tmux — even when the
+terminal also sits inside Rex, because children follow the pane the session lives in. Otherwise a
+non-empty `REX_BLOCK` picks rex. An explicit `terminal` value always wins. With neither host,
+`child_start` and `/coord open` refuse and name both hosts.
+
+Rex launches (`terminal` resolved to `rex`, CLI found via `rexBinary` or PATH):
+
+- `launchMode: "window"` — `rex new <project>:<child> --cwd <worktree> --env K=V… --json -- /bin/sh -c <launch>`.
+  The child gets its own rex session; teardown `rex kill`s that session.
+- `launchMode: "split"` — `rex run -b $REX_BLOCK --split=right --focus=false --cwd <worktree> …` adds a
+  block beside the coordinator's own block without stealing focus. The block shares the
+  coordinator's session, so teardown closes the block only — a split child is never torn down with
+  a session kill, which would take the coordinator with it.
+- The child's role travels as `--env` flags (`PI_COORD_ROLE`, `PI_COORD_PROJECT`,
+  `PI_COORD_PROJECT_NAME`, `PI_COORD_CHILD`); the launch command itself is the same
+  `env -u` hygiene string the tmux path uses.
+
+Rex limits: closing does not rebalance any layout (there is no layout command; the tmux path is
+unchanged); `--env` values persist with the rex terminal across app restore; rex needs the Rex app
+reachable, named by `rexBinary` when `rex` is not on `PATH`; and a `split` launch without
+`REX_BLOCK` (forcing `terminal: "rex"` from a tmux or plain terminal) falls back to one window
+launch per child with a warning naming the fallback — it never anchors on a block that is not the
+coordinator's.
+
+The rex block id, window id, and session id are stored on the child record (fields
+`tmuxPaneId`, `tmuxWindowId`, `rexSessionId`); split children store no session id on purpose.
 
 ## Safety and limits
 
 - **Fork safety:** `/fork` and `/clone` copy entries into a session with a new ID. The extension checks `saved.sessionId === currentSessionId`, so forks never inherit a coordinator or child role.
 - **Idle-only delivery:** incoming mail waits while you are typing in the editor, while a dialog is open, or while the session is busy. Pending messages batch into one turn and are marked delivered only after their IDs appear in the recipient's session entries.
 - **Remote-write guard:** active in coordinator and child sessions only. Uses `extensions/shell-command.ts` to match bash commands against `guardedCommands` (pre-populated with `git push`, `gh pr` writes, and `gh issue` writes, and fully editable in `/coord settings`), asking you to confirm the exact command (blocks without UI). Clear `guardedCommands` (`[]`) to turn it off. This prevents mistakes; it is not a security barrier, and `AGENTS.md` rules still apply.
-- **tmux only in v1:** all tmux and git worktree launch code lives in `launcher.ts`.
+- **Backend split:** all tmux and git worktree launch code lives in `launcher.ts`; the rex CLI lives in `rex-launcher.ts`. `implementation.ts` resolves one backend per launch (a `TerminalOps` object), so queue, mail, policy, and store logic are shared and the tmux path keeps its exact argv.
 
 ## Bundled skill
 

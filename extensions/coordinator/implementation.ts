@@ -8,8 +8,10 @@ import {
 	configPath,
 	loadConfig,
 	resolveProjectDir,
+	resolveTerminal,
 	saveConfig,
 	validateChildName,
+	type TerminalEnv,
 } from "./config.js";
 import {
 	COORD_MAIL_CUSTOM_TYPE,
@@ -39,6 +41,16 @@ import {
 	type WorktreeRemovalInspection,
 } from "./launcher.js";
 import {
+	closeRexBlock as defaultCloseRexBlock,
+	closeRexSession as defaultCloseRexSession,
+	isInsideRex as defaultIsInsideRex,
+	isRexBlockAlive as defaultIsRexBlockAlive,
+	openRexTarget as defaultOpenRexTarget,
+	resolveRexBinary,
+	type RexLaunchResult,
+	type RexTarget,
+} from "./rex-launcher.js";
+import {
 	appendLog,
 	CoordinatorStoreCorruptionError,
 	countQueuedChildren,
@@ -61,6 +73,7 @@ import type {
 	ReportStatus,
 	RoleBinding,
 	SendKind,
+	TerminalBackend,
 } from "./types.js";
 
 export const COORD_ROLE_ENTRY_TYPE = "coord-role";
@@ -117,6 +130,103 @@ export function setAgentDirForTesting(dir: string | null): void {
 
 function getLauncherOps(): LauncherOps {
 	return { ...defaultLauncherOps, ...(testLauncherOps ?? {}) };
+}
+
+/**
+ * rex-side seams, same null-gated pattern as LauncherOps. Tests inject a fake
+ * rex backend here; defaults delegate to rex-launcher.ts.
+ */
+export interface RexOps {
+	isInsideRex: () => boolean;
+	openRexTarget: (params: RexTarget & { direction?: string }) => RexLaunchResult;
+	isRexBlockAlive: (
+		blockId: string | null | undefined,
+		options?: { session?: string; rexBinary?: string },
+	) => boolean;
+	closeRexBlock: (
+		blockId: string | null | undefined,
+		options?: { sessionId?: string; rexBinary?: string },
+	) => boolean;
+	closeRexSession: (sessionId: string | null | undefined, options?: { rexBinary?: string }) => boolean;
+}
+
+const defaultRexOps: RexOps = {
+	isInsideRex: () => defaultIsInsideRex(getTerminalEnv()),
+	openRexTarget: (params) => defaultOpenRexTarget(params),
+	isRexBlockAlive: (blockId, options) => defaultIsRexBlockAlive(blockId, options),
+	closeRexBlock: (blockId, options) => defaultCloseRexBlock(blockId, options),
+	closeRexSession: (sessionId, options) => defaultCloseRexSession(sessionId, options),
+};
+
+let testRexOps: Partial<RexOps> | null = null;
+let testTerminalEnv: TerminalEnv | null = null;
+
+export function setRexLauncherForTesting(ops: Partial<RexOps> | null): void {
+	testRexOps = ops;
+}
+
+/**
+ * Pin the TMUX/REX_BLOCK slice used for backend resolution. The pinned keys
+ * override process.env (empty string = unset); PATH and everything else stay
+ * real so rex binary resolution still works. Null restores process.env.
+ */
+export function setTerminalEnvForTesting(env: TerminalEnv | null): void {
+	testTerminalEnv = env ? { TMUX: env.TMUX ?? "", REX_BLOCK: env.REX_BLOCK ?? "" } : null;
+}
+
+function getTerminalEnv(): NodeJS.ProcessEnv {
+	return testTerminalEnv ? { ...process.env, ...testTerminalEnv } : process.env;
+}
+
+function getRexOps(): RexOps {
+	return { ...defaultRexOps, ...(testRexOps ?? {}) };
+}
+
+/** Params for TerminalOps.openTarget; tmux reads targetPane, rex reads the env map. */
+export interface TerminalLaunchParams {
+	mode: LaunchMode;
+	windowName: string;
+	cwd: string;
+	command: string;
+	targetPane?: string;
+	env?: Record<string, string>;
+}
+
+export interface TerminalLaunchResult {
+	windowId: string;
+	paneId: string;
+	/** Rex window-mode teardown id. Never set for split blocks or tmux. */
+	rexSessionId?: string;
+}
+
+/**
+ * One terminal backend's live operations, LauncherOps-shaped so call sites
+ * read the same for tmux and rex. rex stores blockId in tmuxPaneId and
+ * windowId in tmuxWindowId; window-mode sessions land in rexSessionId.
+ */
+export interface TerminalOps {
+	backend: TerminalBackend;
+	isInside: () => boolean;
+	openTarget: (params: TerminalLaunchParams) => TerminalLaunchResult;
+	isPaneAlive: (paneId: string | null | undefined, options?: { rexSessionId?: string | null }) => boolean;
+	closePane: (
+		paneId: string | null | undefined,
+		options?: { windowId?: string | null; rebalance?: boolean; rexSessionId?: string | null },
+	) => boolean;
+}
+
+/**
+ * PI_COORD_* map for a rex `--env` launch. Mirrors the inline assignments
+ * buildFreshChildCommand already carries; rex saves `--env` values with the
+ * terminal, so the binding also survives a rex server restart.
+ */
+function childTerminalEnv(projectName: string, projectDir: string, childName: string): Record<string, string> {
+	return {
+		PI_COORD_ROLE: "child",
+		PI_COORD_PROJECT: resolve(projectDir),
+		PI_COORD_PROJECT_NAME: projectName,
+		PI_COORD_CHILD: childName,
+	};
 }
 
 function getAgentDir(): string {
@@ -283,6 +393,97 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** The tmux backend: every call delegates to launcher.ts exactly as before. */
+	function tmuxTerminalOps(): TerminalOps {
+		const launcher = getLauncherOps();
+		return {
+			backend: "tmux",
+			isInside: () => launcher.isInsideTmux(),
+			openTarget: (params) =>
+				launcher.openTmuxTarget({
+					mode: params.mode,
+					windowName: params.windowName,
+					cwd: params.cwd,
+					command: params.command,
+					targetPane: params.targetPane,
+				}),
+			isPaneAlive: (paneId) => launcher.isTmuxPaneAlive(paneId),
+			closePane: (paneId, options) =>
+				launcher.closeTmuxPane(paneId, { windowId: options?.windowId, rebalance: options?.rebalance }),
+		};
+	}
+
+	/**
+	 * The rex backend: every call delegates to rex-launcher.ts. Record fields:
+	 * blockId → tmuxPaneId, windowId → tmuxWindowId, own session → rexSessionId.
+	 * rex has no layout rebalance; the flag is accepted and ignored (documented limit).
+	 */
+	function rexTerminalOps(config: CoordinatorConfig, ctx: ExtensionContext | null): TerminalOps {
+		const rex = getRexOps();
+		const env = getTerminalEnv();
+		const rexBinary = resolveRexBinary(config.rexBinary, env);
+		return {
+			backend: "rex",
+			isInside: () => rex.isInsideRex(),
+			openTarget: (params) => {
+				let mode: LaunchMode = params.mode;
+				// D3: without our own REX_BLOCK there is no safe split anchor — a bare
+				// `rex run --split` lands on whoever's block is focused. Degrade this
+				// launch to window mode (one session per child) and name the fallback.
+				if (mode === "split" && !rex.isInsideRex()) {
+					notifySafe(
+						ctx,
+						`rex split mode needs a Rex pane (REX_BLOCK unset); starting "${params.windowName}" in a new rex window instead.`,
+						"warning",
+					);
+					mode = "window";
+				}
+				const res = rex.openRexTarget({
+					mode,
+					windowName: params.windowName,
+					cwd: params.cwd,
+					command: params.command,
+					...(mode === "split" ? { targetBlock: (env.REX_BLOCK ?? "").trim() } : {}),
+					rexBinary,
+					...(params.env ? { env: params.env } : {}),
+				});
+				return {
+					windowId: res.windowId,
+					paneId: res.blockId,
+					// Only a window-mode session belongs to the child. A split block lives
+					// inside the coordinator's own session; storing that id would let
+					// teardown `rex kill` the coordinator. Split children close by block.
+					...(mode === "window" && res.sessionId ? { rexSessionId: res.sessionId } : {}),
+				};
+			},
+			isPaneAlive: (paneId, options) =>
+				rex.isRexBlockAlive(paneId, {
+					...(options?.rexSessionId ? { session: options.rexSessionId } : {}),
+					rexBinary,
+				}),
+			closePane: (paneId, options) =>
+				options?.rexSessionId
+					? rex.closeRexSession(options.rexSessionId, { rexBinary })
+					: rex.closeRexBlock(paneId, { rexBinary }),
+		};
+	}
+
+	/** Resolve the configured backend against the current env and build its ops. */
+	function getTerminalOps(config: CoordinatorConfig, ctx: ExtensionContext | null = null): TerminalOps {
+		return resolveTerminal(config.terminal, getTerminalEnv()) === "rex"
+			? rexTerminalOps(config, ctx)
+			: tmuxTerminalOps();
+	}
+
+	/**
+	 * True when this session lives in a terminal host children can be launched
+	 * into. Either host is enough: the resolved backend decides the launch shape
+	 * (a rex window launch needs no pane of its own; a tmux launch needs tmux).
+	 */
+	function hasTerminalHost(): boolean {
+		return getLauncherOps().isInsideTmux() || getRexOps().isInsideRex();
+	}
+
 	function refreshStatusBar(ctx: ExtensionContext | null = activeCtx): void {
 		if (!ctx?.hasUI) return;
 		if (!activeRole) {
@@ -311,14 +512,16 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 
 	function reconcileOfflineRunningChildren(role: RoleBinding): void {
 		if (role.role !== "coordinator") return;
-		const launcher = getLauncherOps();
-		if (!launcher.isInsideTmux()) return;
+		if (!hasTerminalHost()) return;
+		const { config } = readCurrentConfig();
+		const ops = getTerminalOps(config);
 
 		const snapshot = readStateSafe(role.projectDir, activeCtx);
 		if (!snapshot) return;
 
 		const deadRunning = Object.values(snapshot.children).filter(
-			(c) => c.status === "running" && c.tmuxPaneId && !launcher.isTmuxPaneAlive(c.tmuxPaneId),
+			(c) =>
+				c.status === "running" && c.tmuxPaneId && !ops.isPaneAlive(c.tmuxPaneId, { rexSessionId: c.rexSessionId }),
 		);
 		if (deadRunning.length === 0) return;
 
@@ -345,15 +548,15 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 	/**
 	 * Fill free running slots according to `maxRunningChildren`:
 	 * 1. Waiting/done/blocked children with pending mail (if live, mark running; if offline, leave for /coord open).
-	 * 2. Oldest approved queued child (opens tmux window).
+	 * 2. Oldest approved queued child (opens a terminal window/split on the resolved backend).
 	 */
 	function promoteQueuedChildren(role: RoleBinding, ctx: ExtensionContext | null): string[] {
 		if (role.role !== "coordinator") return [];
-		const launcher = getLauncherOps();
-		if (!launcher.isInsideTmux()) return [];
+		if (!hasTerminalHost()) return [];
 
 		reconcileOfflineRunningChildren(role);
 		const { config } = readCurrentConfig();
+		const ops = getTerminalOps(config, ctx);
 		const launchedNames: string[] = [];
 
 		for (let step = 0; step < config.maxRunningChildren; step++) {
@@ -366,7 +569,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 
 			if (candidate.kind === "mail") {
 				const child = candidate.child;
-				const alive = launcher.isTmuxPaneAlive(child.tmuxPaneId);
+				const alive = ops.isPaneAlive(child.tmuxPaneId, { rexSessionId: child.rexSessionId });
 				if (!alive) {
 					mutateProjectState(role.projectDir, role.projectName, (s) => {
 						const cur = s.children[child.name];
@@ -389,7 +592,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				continue;
 			}
 
-			// Launch queued child in a new tmux window
+			// Launch queued child in a new terminal window/split on the resolved backend
 			const child = candidate.child;
 			try {
 				const kickoff = buildChildKickoffPrompt(child, role.projectName, role.projectDir);
@@ -402,12 +605,13 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					model: child.model,
 					thinking: child.thinking,
 				});
-				const win = launcher.openTmuxTarget({
+				const win = ops.openTarget({
 					mode: config.launchMode,
 					windowName: `${role.projectName}:${child.name}`,
 					cwd: child.worktreePath,
 					command: cmd,
 					targetPane: process.env.TMUX_PANE,
+					env: childTerminalEnv(role.projectName, role.projectDir, child.name),
 				});
 				mutateProjectState(role.projectDir, role.projectName, (s) => {
 					const cur = s.children[child.name];
@@ -415,6 +619,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 						cur.status = "running";
 						cur.tmuxWindowId = win.windowId;
 						cur.tmuxPaneId = win.paneId;
+						cur.rexSessionId = win.rexSessionId;
 						cur.lastError = undefined;
 						cur.updatedAt = new Date().toISOString();
 					}
@@ -424,7 +629,11 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					event: "child_launched",
 					actor: "coordinator",
 					child: child.name,
-					details: { windowId: win.windowId, paneId: win.paneId },
+					details: {
+						windowId: win.windowId,
+						paneId: win.paneId,
+						...(win.rexSessionId ? { rexSessionId: win.rexSessionId } : {}),
+					},
 				});
 				launchedNames.push(child.name);
 			} catch (error) {
@@ -849,7 +1058,6 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 	function loadPanelSnapshot(ctx: ExtensionContext): CoordinatorPanelSnapshot {
 		const cfgFile = configPath(getAgentDir());
 		const { config } = readCurrentConfig();
-		const launcher = getLauncherOps();
 
 		if (!activeRole || activeRole.role !== "coordinator") {
 			return {
@@ -862,10 +1070,12 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				config,
 				configPath: cfgFile,
 				envBaseDirOverride: process.env.PI_COORDINATOR_DIR?.trim() || null,
+				env: getTerminalEnv(),
 			};
 		}
 
 		reconcileOfflineRunningChildren(activeRole);
+		const ops = getTerminalOps(config);
 		const state = readStateSafe(activeRole.projectDir, ctx);
 		const pendingMap = state ? getPendingMailMap(state) : new Map<string, number>();
 		const children = state
@@ -873,7 +1083,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
 					.map((record) => ({
 						record,
-						paneAlive: launcher.isTmuxPaneAlive(record.tmuxPaneId),
+						paneAlive: ops.isPaneAlive(record.tmuxPaneId, { rexSessionId: record.rexSessionId }),
 						pendingMail: pendingMap.get(record.name) ?? 0,
 					}))
 			: [];
@@ -888,6 +1098,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			config,
 			configPath: cfgFile,
 			envBaseDirOverride: process.env.PI_COORDINATOR_DIR?.trim() || null,
+			env: getTerminalEnv(),
 		};
 	}
 
@@ -1192,11 +1403,11 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				reconcileOfflineRunningChildren(activeRole);
 				const state = readStateSafe(activeRole.projectDir, ctx);
 				if (!state) return;
-				const launcher = getLauncherOps();
+				const ops = getTerminalOps(config);
 				const pendingMailBySlot = getPendingMailMap(state);
 				const paneAliveByChild = new Map<string, boolean>();
 				for (const child of Object.values(state.children)) {
-					paneAliveByChild.set(child.name, launcher.isTmuxPaneAlive(child.tmuxPaneId));
+					paneAliveByChild.set(child.name, ops.isPaneAlive(child.tmuxPaneId, { rexSessionId: child.rexSessionId }));
 				}
 				notifySafe(ctx, formatChildrenTable(state, config, { pendingMailBySlot, paneAliveByChild }), "info");
 				return;
@@ -1245,9 +1456,10 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					return;
 				}
 
-				const launcher = getLauncherOps();
+				const ops = getTerminalOps(config);
 				const closedNames: string[] = [];
 				let panesClosed = 0;
+				let rexBlocksClosed = 0;
 				const worktreesRemoved: string[] = [];
 				const worktreesKept: string[] = [];
 				const worktreeErrors: string[] = [];
@@ -1256,22 +1468,30 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					const cur = readStateSafe(activeRole.projectDir, ctx)?.children[childName];
 					if (!cur || cur.status === "closed") continue;
 
-					const paneAlive = Boolean(cur.tmuxPaneId && launcher.isTmuxPaneAlive(cur.tmuxPaneId));
+					const paneAlive = Boolean(
+						cur.tmuxPaneId && ops.isPaneAlive(cur.tmuxPaneId, { rexSessionId: cur.rexSessionId }),
+					);
 					if (cur.status === "running" && paneAlive && ctx.hasUI) {
 						const ok = await ctx.ui.confirm(
 							`Close running child "${childName}"?`,
-							`Child "${childName}" is currently running in pane ${cur.tmuxPaneId}.\nClosing will kill its tmux pane (its session file and STATE/REPORT files stay on disk).`,
+							ops.backend === "rex"
+								? `Child "${childName}" is currently running in rex block ${cur.tmuxPaneId}.\nClosing will end its rex terminal (its session file and STATE/REPORT files stay on disk).`
+								: `Child "${childName}" is currently running in pane ${cur.tmuxPaneId}.\nClosing will kill its tmux pane (its session file and STATE/REPORT files stay on disk).`,
 						);
 						if (!ok) continue;
 					}
 
 					const paneClosed = paneAlive
-						? launcher.closeTmuxPane(cur.tmuxPaneId, {
+						? ops.closePane(cur.tmuxPaneId, {
 								windowId: cur.tmuxWindowId,
 								rebalance: config.launchMode === "split",
+								rexSessionId: cur.rexSessionId,
 							})
 						: false;
-					if (paneClosed) panesClosed += 1;
+					if (paneClosed) {
+						if (ops.backend === "rex") rexBlocksClosed += 1;
+						else panesClosed += 1;
+					}
 
 					mutateProjectState(activeRole.projectDir, activeRole.projectName, (s) => {
 						const item = s.children[childName]!;
@@ -1281,6 +1501,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 						if (paneClosed) {
 							item.tmuxPaneId = null;
 							item.tmuxWindowId = null;
+							item.rexSessionId = undefined;
 						}
 						return { state: s, result: undefined };
 					});
@@ -1311,6 +1532,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				refreshStatusBar(ctx);
 				const parts: string[] = [`Closed ${closedNames.join(", ")}.`];
 				if (panesClosed > 0) parts.push(`Closed ${panesClosed} tmux pane(s).`);
+				if (rexBlocksClosed > 0) parts.push(`Closed ${rexBlocksClosed} rex block(s).`);
 				if (worktreesRemoved.length > 0) parts.push(`Removed worktree(s): ${worktreesRemoved.join(", ")}.`);
 				if (worktreesKept.length > 0) parts.push(`Kept worktree(s): ${worktreesKept.join(", ")} (run /coord cleanup later).`);
 				if (worktreeErrors.length > 0) parts.push(`Worktree errors: ${worktreeErrors.join("; ")}.`);
@@ -1363,11 +1585,11 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					notifySafe(ctx, "Usage: /coord open <name>", "warning");
 					return;
 				}
-				const launcher = getLauncherOps();
-				if (!launcher.isInsideTmux()) {
-					notifySafe(ctx, "/coord open requires tmux.", "error");
+				if (!hasTerminalHost()) {
+					notifySafe(ctx, "/coord open requires tmux or rex.", "error");
 					return;
 				}
+				const ops = getTerminalOps(config, ctx);
 				const state = readStateSafe(activeRole.projectDir, ctx);
 				const child = state?.children[childName];
 				if (!child) {
@@ -1387,26 +1609,32 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					if (!reopen) return;
 				}
 
-				if (child.tmuxPaneId && launcher.isTmuxPaneAlive(child.tmuxPaneId)) {
-					notifySafe(ctx, `Child "${childName}" is already live in pane ${child.tmuxPaneId}.`, "info");
+				if (child.tmuxPaneId && ops.isPaneAlive(child.tmuxPaneId, { rexSessionId: child.rexSessionId })) {
+					notifySafe(
+						ctx,
+						`Child "${childName}" is already live in ${ops.backend === "rex" ? "rex block" : "pane"} ${child.tmuxPaneId}.`,
+						"info",
+					);
 					return;
 				}
 
 				const hasSessionFile = Boolean(child.sessionFile && existsSync(child.sessionFile));
 				if (hasSessionFile) {
 					const cmd = buildReopenChildCommand({ sessionFile: child.sessionFile! });
-					const win = launcher.openTmuxTarget({
+					const win = ops.openTarget({
 						mode: config.launchMode,
 						windowName: `${activeRole.projectName}:${child.name}`,
 						cwd: child.worktreePath,
 						command: cmd,
 						targetPane: process.env.TMUX_PANE,
+						env: childTerminalEnv(activeRole.projectName, activeRole.projectDir, child.name),
 					});
 					mutateProjectState(activeRole.projectDir, activeRole.projectName, (s) => {
 						const cur = s.children[child.name]!;
 						cur.status = "running";
 						cur.tmuxWindowId = win.windowId;
 						cur.tmuxPaneId = win.paneId;
+						cur.rexSessionId = win.rexSessionId;
 						cur.closedAt = undefined;
 						cur.updatedAt = new Date().toISOString();
 						return { state: s, result: undefined };
@@ -1415,10 +1643,19 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 						event: "child_reopened",
 						actor: "user",
 						child: child.name,
-						details: { windowId: win.windowId, paneId: win.paneId, sessionFile: child.sessionFile },
+						details: {
+							windowId: win.windowId,
+							paneId: win.paneId,
+							sessionFile: child.sessionFile,
+							...(win.rexSessionId ? { rexSessionId: win.rexSessionId } : {}),
+						},
 					});
 					refreshStatusBar(ctx);
-					notifySafe(ctx, `Reopened child "${child.name}" in pane ${win.paneId}.`, "info");
+					notifySafe(
+						ctx,
+						`Reopened child "${child.name}" in ${ops.backend === "rex" ? "rex block" : "pane"} ${win.paneId}.`,
+						"info",
+					);
 					return;
 				}
 
@@ -1443,18 +1680,20 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					model: child.model,
 					thinking: child.thinking,
 				});
-				const win = launcher.openTmuxTarget({
+				const win2 = ops.openTarget({
 					mode: config.launchMode,
 					windowName: `${activeRole.projectName}:${child.name}`,
 					cwd: child.worktreePath,
 					command: cmd,
 					targetPane: process.env.TMUX_PANE,
+					env: childTerminalEnv(activeRole.projectName, activeRole.projectDir, child.name),
 				});
 				mutateProjectState(activeRole.projectDir, activeRole.projectName, (s) => {
 					const cur = s.children[child.name]!;
 					cur.status = "running";
-					cur.tmuxWindowId = win.windowId;
-					cur.tmuxPaneId = win.paneId;
+					cur.tmuxWindowId = win2.windowId;
+					cur.tmuxPaneId = win2.paneId;
+					cur.rexSessionId = win2.rexSessionId;
 					cur.closedAt = undefined;
 					cur.updatedAt = new Date().toISOString();
 					return { state: s, result: undefined };
@@ -1463,10 +1702,18 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					event: "child_restarted_fresh",
 					actor: "user",
 					child: child.name,
-					details: { windowId: win.windowId, paneId: win.paneId },
+					details: {
+						windowId: win2.windowId,
+						paneId: win2.paneId,
+						...(win2.rexSessionId ? { rexSessionId: win2.rexSessionId } : {}),
+					},
 				});
 				refreshStatusBar(ctx);
-				notifySafe(ctx, `Started fresh session for "${child.name}" in pane ${win.paneId}.`, "info");
+				notifySafe(
+					ctx,
+					`Started fresh session for "${child.name}" in ${ops.backend === "rex" ? "rex block" : "pane"} ${win2.paneId}.`,
+					"info",
+				);
 				return;
 			}
 
@@ -1607,8 +1854,10 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 					return textResult("Error: child_start is only available in an active coordinator session.");
 				}
 				const launcher = getLauncherOps();
-				if (!launcher.isInsideTmux()) {
-					return textResult("Error: child_start requires tmux in v1. Start Pi inside tmux and retry.");
+				if (!hasTerminalHost()) {
+					return textResult(
+						"Error: child_start requires tmux or rex. Start Pi inside tmux or inside a Rex terminal and retry.",
+					);
 				}
 				if (!ctx.hasUI) {
 					return textResult("Error: child_start requires interactive UI confirmation from the user.");
@@ -1858,25 +2107,26 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				const launched = promoteQueuedChildren(activeRole, ctx);
 				const afterState = readStateSafe(activeRole.projectDir, ctx);
 				refreshStatusBar(ctx);
+				const launchTerm = getTerminalOps(config).backend === "rex" ? "rex" : "tmux";
 
 				if (validated.length === 1 && createdRecords.length === 1) {
 					const only = createdRecords[0]!;
 					const finalChild = afterState?.children[only.name] ?? only;
 					if (finalChild.status === "failed") {
 						return textResult(
-							`Error: Approved child "${only.name}", but tmux launch failed: ${finalChild.lastError ?? "unknown error"}. Record kept as failed; nothing was deleted.`,
+							`Error: Approved child "${only.name}", but ${launchTerm} launch failed: ${finalChild.lastError ?? "unknown error"}. Record kept as failed; nothing was deleted.`,
 							{ child: finalChild },
 						);
 					}
 					const statusNote = launched.includes(only.name)
-						? `Started child "${only.name}" in tmux pane ${finalChild.tmuxPaneId}.`
+						? `Started child "${only.name}" in ${launchTerm === "rex" ? "rex block" : "tmux pane"} ${finalChild.tmuxPaneId}.`
 						: `Queued child "${only.name}" (${countRunningChildren(afterState ?? state)}/${config.maxRunningChildren} slots in use). It will start automatically when a slot opens.`;
 					return textResult(statusNote, { child: finalChild, launched: launched.includes(only.name) });
 				}
 
 				const finalChildren = createdRecords.map((r) => afterState?.children[r.name] ?? r);
 				const lines = finalChildren.map((c) => {
-					if (c.status === "failed") return `- ${c.name}: failed (${c.lastError ?? "tmux launch failed"})`;
+					if (c.status === "failed") return `- ${c.name}: failed (${c.lastError ?? `${launchTerm} launch failed`})`;
 					if (launched.includes(c.name)) return `- ${c.name}: started (pane ${c.tmuxPaneId})`;
 					return `- ${c.name}: queued`;
 				});
@@ -2071,11 +2321,11 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				return textResult("Error: Project state is unreadable.");
 			}
 			const { config } = readCurrentConfig();
-			const launcher = getLauncherOps();
+			const ops = getTerminalOps(config);
 			const pendingMailBySlot = getPendingMailMap(state);
 			const paneAliveByChild = new Map<string, boolean>();
 			for (const child of Object.values(state.children)) {
-				paneAliveByChild.set(child.name, launcher.isTmuxPaneAlive(child.tmuxPaneId));
+				paneAliveByChild.set(child.name, ops.isPaneAlive(child.tmuxPaneId, { rexSessionId: child.rexSessionId }));
 			}
 			const text = formatChildrenTable(state, config, { pendingMailBySlot, paneAliveByChild });
 			return textResult(text, {
