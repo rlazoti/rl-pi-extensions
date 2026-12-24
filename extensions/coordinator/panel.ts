@@ -6,8 +6,10 @@ import {
 	MAX_ALLOWED_AUTO_MESSAGES,
 	MAX_ALLOWED_ROUNDS,
 	MAX_ALLOWED_RUNNING_CHILDREN,
+	resolveTerminal,
+	type TerminalEnv,
 } from "./config.js";
-import type { AutonomyLevel, ChildRecord, ChildStatus, CoordinatorConfig, RoleBinding } from "./types.js";
+import type { AutonomyLevel, ChildRecord, ChildStatus, CoordinatorConfig, RoleBinding, TerminalSetting } from "./types.js";
 
 export const PANEL_HEIGHT_PERCENT = 55;
 
@@ -29,6 +31,8 @@ export interface CoordinatorPanelSnapshot {
 	config: CoordinatorConfig;
 	configPath: string;
 	envBaseDirOverride: string | null;
+	/** Env slice for the resolved-backend display. Defaults to process.env when omitted. */
+	env?: TerminalEnv;
 }
 
 export type CoordinatorPanelResult =
@@ -58,11 +62,22 @@ export interface CoordinatorPanelOptions {
 interface SettingRowSpec {
 	key: keyof CoordinatorConfig;
 	label: string;
-	help: string;
-	format: (cfg: CoordinatorConfig) => string;
+	help: string | ((cfg: CoordinatorConfig, snapshot: CoordinatorPanelSnapshot) => string);
+	format: (cfg: CoordinatorConfig, snapshot: CoordinatorPanelSnapshot) => string;
 }
 
-const SETTING_ROWS: readonly SettingRowSpec[] = [
+function terminalEnv(snapshot: CoordinatorPanelSnapshot): TerminalEnv {
+	return snapshot.env ?? process.env;
+}
+
+export const SETTING_ROWS: readonly SettingRowSpec[] = [
+	{
+		key: "terminal",
+		label: "Terminal backend",
+		help: (c, s) =>
+			`Which terminal launches children: auto = tmux in tmux, rex in Rex; resolved: ${resolveTerminal(c.terminal, terminalEnv(s))}`,
+		format: (c, s) => `${c.terminal} (${resolveTerminal(c.terminal, terminalEnv(s))})`,
+	},
 	{
 		key: "launchMode",
 		label: "Launch mode",
@@ -304,7 +319,12 @@ export class CoordinatorPanel implements Component, Focusable {
 		const cur = this.snapshot.config;
 		let next: CoordinatorConfig | null = null;
 
-		if (spec.key === "launchMode") {
+		if (spec.key === "terminal") {
+			const order: TerminalSetting[] = ["auto", "tmux", "rex"];
+			const idx = order.indexOf(cur.terminal);
+			const nextIdx = (((delta > 0 ? idx + 1 : idx + 2) % 3) + 3) % 3;
+			next = { ...cur, terminal: order[nextIdx]! };
+		} else if (spec.key === "launchMode") {
 			next = { ...cur, launchMode: cur.launchMode === "split" ? "window" : "split" };
 		} else if (spec.key === "maxRunningChildren") {
 			const val = clamp(cur.maxRunningChildren + delta, 1, MAX_ALLOWED_RUNNING_CHILDREN);
@@ -469,7 +489,7 @@ export class CoordinatorPanel implements Component, Focusable {
 			return;
 		}
 		if (matchesKey(data, Key.enter) || data === " ") {
-			if (spec.key === "launchMode") {
+			if (spec.key === "launchMode" || spec.key === "terminal") {
 				this.adjustSetting(1);
 			}
 		}
@@ -778,7 +798,7 @@ export class CoordinatorPanel implements Component, Focusable {
 			const labelCol = selected
 				? this.theme.bold(this.theme.fg("text", padCell(spec.label, labelW)))
 				: this.theme.fg("muted", padCell(spec.label, labelW));
-			const rawVal = oneLine(spec.format(s.config));
+			const rawVal = oneLine(spec.format(s.config, s));
 			const valCol = selected
 				? this.theme.bold(this.theme.fg("accent", `[ ${rawVal} ]`))
 				: this.theme.fg("text", `  ${rawVal}`);
@@ -790,7 +810,8 @@ export class CoordinatorPanel implements Component, Focusable {
 			lines.push("");
 			lines.push(this.divider(width));
 			const helpBudget = Math.max(1, Math.min(2, budget - lines.length));
-			for (const line of wrapWords(focused.help, width, helpBudget)) {
+			const helpText = typeof focused.help === "function" ? focused.help(s.config, s) : focused.help;
+			for (const line of wrapWords(helpText, width, helpBudget)) {
 				lines.push(fit(this.theme.fg("muted", line), width));
 			}
 		}

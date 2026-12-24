@@ -2,6 +2,10 @@ export type AutonomyLevel = "ask" | "bounded";
 
 export type LaunchMode = "split" | "window";
 
+export type TerminalBackend = "tmux" | "rex";
+
+export type TerminalSetting = TerminalBackend | "auto";
+
 export type ChildStatus =
 	| "queued"
 	| "running"
@@ -23,6 +27,8 @@ export interface CoordinatorConfig {
 	correctionRounds: number;
 	maxAutomaticMessages: number;
 	launchMode: LaunchMode;
+	terminal: TerminalSetting;
+	rexBinary: string;
 	baseDir: string;
 	guardedCommands: string[];
 }
@@ -63,6 +69,7 @@ export interface ChildRecord {
 	sessionFile: string | null;
 	tmuxPaneId: string | null;
 	tmuxWindowId: string | null;
+	rexSessionId?: string;
 	lastReportStatus?: ReportStatus;
 	lastReportSummary?: string;
 	lastReportCommit?: string;

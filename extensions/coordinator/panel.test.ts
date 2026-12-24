@@ -5,6 +5,7 @@ import { visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import {
 	CoordinatorPanel,
 	PANEL_HEIGHT_PERCENT,
+	SETTING_ROWS,
 	type CoordinatorPanelActions,
 	type CoordinatorPanelResult,
 	type CoordinatorPanelSnapshot,
@@ -80,11 +81,15 @@ function makeSnapshot(overrides: Partial<CoordinatorPanelSnapshot> = {}): Coordi
 			correctionRounds: 3,
 			maxAutomaticMessages: 10,
 			launchMode: "split",
+			terminal: "auto",
+			rexBinary: "",
 			baseDir: "/Users/alice/.pi/coordinator",
 			guardedCommands: ["git push"],
 		},
 		configPath: "/Users/alice/.pi/agent/coordinator.json",
 		envBaseDirOverride: null,
+		// Pinned empty so "auto" resolves to tmux no matter the test runner's own TMUX/REX_BLOCK.
+		env: {},
 		...overrides,
 	};
 }
@@ -201,7 +206,7 @@ test("Children tab keys drive level, rounds, pause, open, close, close_all, clea
 	}
 });
 
-test("Settings tab edits launchMode, numeric settings, and baseDir", async () => {
+test("Settings tab edits terminal backend, launchMode, numeric settings, and baseDir", async () => {
 	const snap = makeSnapshot();
 	const saved: CoordinatorConfig[] = [];
 	const doneResults: CoordinatorPanelResult[] = [];
@@ -226,26 +231,37 @@ test("Settings tab edits launchMode, numeric settings, and baseDir", async () =>
 		{ initialTab: "settings" },
 	);
 
-	// Row 0: launchMode split -> window
+	// Row 0: terminal auto -> tmux (Enter/space) -> rex (right) -> tmux (left wraps back)
+	panel.handleInput(" ");
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(saved.at(-1)?.terminal, "tmux");
+	panel.handleInput("=");
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(saved.at(-1)?.terminal, "rex");
+	panel.handleInput("-");
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(saved.at(-1)?.terminal, "tmux");
+
+	// Row 1: launchMode split -> window
+	panel.handleInput("j");
+	assert.equal(panel.selectedSettingKey, "launchMode");
 	panel.handleInput(" ");
 	await new Promise((r) => setTimeout(r, 10));
 	assert.equal(saved.at(-1)?.launchMode, "window");
 
-	// Row 1: maxRunningChildren 3 -> 4
+	// Row 2: maxRunningChildren 3 -> 4
 	panel.handleInput("j");
+	assert.equal(panel.selectedSettingKey, "maxRunningChildren");
 	panel.handleInput("+");
 	await new Promise((r) => setTimeout(r, 10));
 	assert.equal(saved.at(-1)?.maxRunningChildren, 4);
 
-	// Move to row 4 (baseDir) and press Enter -> returns edit_base_dir
-	panel.handleInput("j");
-	panel.handleInput("j");
-	panel.handleInput("j");
-	assert.equal(panel.selectedSettingKey, "baseDir");
+	// Walk to the baseDir row and press Enter -> returns edit_base_dir
+	while (panel.selectedSettingKey !== "baseDir") panel.handleInput("j");
 	panel.handleInput("\r");
 	assert.deepEqual(doneResults, [{ kind: "edit_base_dir", tab: "settings" }]);
 
-	// Row 5 (guardedCommands) -> returns edit_guarded_commands
+	// The guardedCommands row -> returns edit_guarded_commands
 	const guardResults: CoordinatorPanelResult[] = [];
 	const panel2 = new CoordinatorPanel(
 		fakeTui(30).tui,
@@ -254,10 +270,51 @@ test("Settings tab edits launchMode, numeric settings, and baseDir", async () =>
 		(r) => guardResults.push(r),
 		{ initialTab: "settings" },
 	);
-	for (let i = 0; i < 5; i++) panel2.handleInput("j");
+	while (panel2.selectedSettingKey !== "guardedCommands") panel2.handleInput("j");
 	assert.equal(panel2.selectedSettingKey, "guardedCommands");
 	panel2.handleInput("\r");
 	assert.deepEqual(guardResults, [{ kind: "edit_guarded_commands", tab: "settings" }]);
+});
+
+test("Settings rows place Terminal backend directly above Launch mode", () => {
+	const terminalRow = SETTING_ROWS.findIndex((r) => r.key === "terminal");
+	const launchRow = SETTING_ROWS.findIndex((r) => r.key === "launchMode");
+	assert.ok(terminalRow >= 0, "terminal row exists");
+	assert.ok(launchRow >= 0, "launchMode row exists");
+	assert.equal(terminalRow, launchRow - 1);
+	assert.equal(SETTING_ROWS[terminalRow]!.label, "Terminal backend");
+});
+
+function settingsRender(snapshot: CoordinatorPanelSnapshot): string[] {
+	const actions: CoordinatorPanelActions = {
+		loadSnapshot: () => snapshot,
+		togglePause: async () => "",
+		setChildLevel: async () => "",
+		setChildRounds: async () => "",
+		updateConfig: async () => "Saved",
+	};
+	const panel = new CoordinatorPanel(fakeTui(40).tui, fakeTheme(), actions, () => {}, { initialTab: "settings" });
+	return panel.render(90);
+}
+
+test("Terminal backend row shows the setting with its resolved value; help names the resolved backend", () => {
+	const plain = settingsRender(makeSnapshot());
+	assert.ok(plain.some((l) => l.includes("Terminal backend") && l.includes("auto (tmux)")));
+	assert.ok(plain.some((l) => l.includes("resolved: tmux")));
+
+	const inRex = settingsRender(makeSnapshot({ env: { REX_BLOCK: "blk-7" } }));
+	assert.ok(inRex.some((l) => l.includes("auto (rex)")));
+	assert.ok(inRex.some((l) => l.includes("resolved: rex")));
+
+	// tmux nested in Rex: TMUX wins.
+	const nested = settingsRender(makeSnapshot({ env: { TMUX: "sock,1,0", REX_BLOCK: "blk-7" } }));
+	assert.ok(nested.some((l) => l.includes("auto (tmux)")));
+
+	// An explicit setting wins and the display shows both the setting and the resolution.
+	const explicit = settingsRender(
+		makeSnapshot({ config: { ...makeSnapshot().config, terminal: "tmux" }, env: { REX_BLOCK: "blk-7" } }),
+	);
+	assert.ok(explicit.some((l) => l.includes("tmux (tmux)")));
 });
 
 test("Non-coordinator session shows Start coordinator prompt and Enter/i returns init action", () => {

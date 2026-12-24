@@ -3,7 +3,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, wr
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DEFAULT_GUARDED_COMMANDS } from "./guard.js";
-import type { CoordinatorConfig, LaunchMode } from "./types.js";
+import type { CoordinatorConfig, LaunchMode, TerminalBackend, TerminalSetting } from "./types.js";
 
 export { DEFAULT_GUARDED_COMMANDS };
 
@@ -13,6 +13,8 @@ export const DEFAULT_MAX_RUNNING_CHILDREN = 3;
 export const DEFAULT_CORRECTION_ROUNDS = 3;
 export const DEFAULT_MAX_AUTOMATIC_MESSAGES = 10;
 export const DEFAULT_LAUNCH_MODE: LaunchMode = "split";
+export const DEFAULT_TERMINAL: TerminalSetting = "auto";
+export const DEFAULT_REX_BINARY = "";
 
 export const MAX_ALLOWED_RUNNING_CHILDREN = 20;
 export const MAX_ALLOWED_ROUNDS = 20;
@@ -33,6 +35,8 @@ export function defaultConfig(home = homedir()): CoordinatorConfig {
 		correctionRounds: DEFAULT_CORRECTION_ROUNDS,
 		maxAutomaticMessages: DEFAULT_MAX_AUTOMATIC_MESSAGES,
 		launchMode: DEFAULT_LAUNCH_MODE,
+		terminal: DEFAULT_TERMINAL,
+		rexBinary: DEFAULT_REX_BINARY,
 		baseDir: defaultBaseDir(home),
 		guardedCommands: [...DEFAULT_GUARDED_COMMANDS],
 	};
@@ -46,6 +50,25 @@ function expandHome(raw: string, home: string): string {
 	if (raw === "~") return home;
 	if (raw.startsWith("~/")) return join(home, raw.slice(2));
 	return raw;
+}
+
+/** The environment slice resolveTerminal reads. */
+export interface TerminalEnv {
+	TMUX?: string;
+	REX_BLOCK?: string;
+}
+
+/**
+ * Decide which terminal backend launches children. Pure: the caller passes the env slice.
+ * An explicit setting always wins. With "auto", a non-empty TMUX picks tmux even when
+ * REX_BLOCK is also set (tmux nested in Rex follows the pane the session lives in);
+ * otherwise a non-empty REX_BLOCK picks rex; otherwise tmux (keeps the refusal path).
+ */
+export function resolveTerminal(terminal: TerminalSetting, env: TerminalEnv): TerminalBackend {
+	if (terminal === "tmux" || terminal === "rex") return terminal;
+	if (env.TMUX) return "tmux";
+	if (env.REX_BLOCK) return "rex";
+	return "tmux";
 }
 
 function parsePositiveInt(
@@ -75,6 +98,8 @@ export function parseConfig(
 	let correctionRounds = defaults.correctionRounds;
 	let maxAutomaticMessages = defaults.maxAutomaticMessages;
 	let launchMode: LaunchMode = defaults.launchMode;
+	let terminal: TerminalSetting = defaults.terminal;
+	let rexBinary = defaults.rexBinary;
 	let baseDir = defaults.baseDir;
 	let guardedCommands: string[] = [...defaults.guardedCommands];
 
@@ -109,6 +134,20 @@ export function parseConfig(
 					launchMode = obj.launchMode;
 				} else {
 					warnings.push(`launchMode must be "split" or "window"; using default "${defaults.launchMode}"`);
+				}
+			}
+			if (obj.terminal !== undefined) {
+				if (obj.terminal === "auto" || obj.terminal === "tmux" || obj.terminal === "rex") {
+					terminal = obj.terminal;
+				} else {
+					warnings.push(`terminal must be "auto", "tmux" or "rex"; using default "${defaults.terminal}"`);
+				}
+			}
+			if (obj.rexBinary !== undefined) {
+				if (typeof obj.rexBinary === "string") {
+					rexBinary = obj.rexBinary.trim();
+				} else {
+					warnings.push(`rexBinary must be a string; using default "${defaults.rexBinary}"`);
 				}
 			}
 			if (obj.baseDir !== undefined) {
@@ -182,6 +221,8 @@ export function parseConfig(
 			correctionRounds,
 			maxAutomaticMessages,
 			launchMode,
+			terminal,
+			rexBinary,
 			baseDir,
 			guardedCommands,
 		},
@@ -234,6 +275,8 @@ export function saveConfig(filePath: string, config: CoordinatorConfig): void {
 		correctionRounds: config.correctionRounds,
 		maxAutomaticMessages: config.maxAutomaticMessages,
 		launchMode: config.launchMode,
+		terminal: config.terminal,
+		rexBinary: config.rexBinary,
 		baseDir: config.baseDir,
 		guardedCommands: config.guardedCommands,
 	};

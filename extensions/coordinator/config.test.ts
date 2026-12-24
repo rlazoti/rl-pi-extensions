@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,9 +9,12 @@ import {
 	DEFAULT_LAUNCH_MODE,
 	DEFAULT_MAX_AUTOMATIC_MESSAGES,
 	DEFAULT_MAX_RUNNING_CHILDREN,
+	DEFAULT_REX_BINARY,
+	DEFAULT_TERMINAL,
 	loadConfig,
 	parseConfig,
 	resolveProjectDir,
+	resolveTerminal,
 	saveConfig,
 	validateChildName,
 	validateProjectName,
@@ -25,6 +28,8 @@ test("parseConfig returns defaults when raw input is missing", () => {
 		correctionRounds: DEFAULT_CORRECTION_ROUNDS,
 		maxAutomaticMessages: DEFAULT_MAX_AUTOMATIC_MESSAGES,
 		launchMode: DEFAULT_LAUNCH_MODE,
+		terminal: DEFAULT_TERMINAL,
+		rexBinary: DEFAULT_REX_BINARY,
 		baseDir: "/Users/alice/.pi/coordinator",
 		guardedCommands: [...DEFAULT_GUARDED_COMMANDS],
 	});
@@ -37,6 +42,8 @@ test("parseConfig accepts valid overrides, supports empty guardedCommands, and m
 			correctionRounds: 2,
 			maxAutomaticMessages: 12,
 			launchMode: "window",
+			terminal: "rex",
+			rexBinary: "  /opt/rex/bin/rex  ",
 			baseDir: "~/custom-coord",
 			guardedCommands: ["mycli deploy", "mycli pr merge"],
 		},
@@ -48,6 +55,8 @@ test("parseConfig accepts valid overrides, supports empty guardedCommands, and m
 		correctionRounds: 2,
 		maxAutomaticMessages: 12,
 		launchMode: "window",
+		terminal: "rex",
+		rexBinary: "/opt/rex/bin/rex",
 		baseDir: "/Users/alice/custom-coord",
 		guardedCommands: ["mycli deploy", "mycli pr merge"],
 	});
@@ -71,16 +80,59 @@ test("parseConfig falls back to defaults with warnings on invalid fields", () =>
 			correctionRounds: "three",
 			maxAutomaticMessages: 999,
 			launchMode: "tab",
+			terminal: "screen",
+			rexBinary: 42,
 			baseDir: "relative/path",
 		},
 		{ home: "/Users/alice" },
 	);
-	assert.equal(loaded.warnings.length, 5);
+	assert.equal(loaded.warnings.length, 7);
 	assert.equal(loaded.config.maxRunningChildren, DEFAULT_MAX_RUNNING_CHILDREN);
 	assert.equal(loaded.config.correctionRounds, DEFAULT_CORRECTION_ROUNDS);
 	assert.equal(loaded.config.maxAutomaticMessages, DEFAULT_MAX_AUTOMATIC_MESSAGES);
 	assert.equal(loaded.config.launchMode, "split");
+	assert.equal(loaded.config.terminal, DEFAULT_TERMINAL);
+	assert.equal(loaded.config.rexBinary, DEFAULT_REX_BINARY);
 	assert.equal(loaded.config.baseDir, "/Users/alice/.pi/coordinator");
+});
+
+test("parseConfig rejects an invalid terminal backend and a non-string rexBinary with named warnings", () => {
+	const loaded = parseConfig({ terminal: "screen", rexBinary: 42 }, { home: "/Users/alice" });
+	assert.deepEqual(loaded.warnings, [
+		`terminal must be "auto", "tmux" or "rex"; using default "auto"`,
+		`rexBinary must be a string; using default ""`,
+	]);
+	assert.equal(loaded.config.terminal, DEFAULT_TERMINAL);
+	assert.equal(loaded.config.rexBinary, DEFAULT_REX_BINARY);
+
+	const emptyObject = parseConfig({}, { home: "/Users/alice" });
+	assert.deepEqual(emptyObject.warnings, []);
+	assert.equal(emptyObject.config.terminal, DEFAULT_TERMINAL);
+	assert.equal(emptyObject.config.rexBinary, DEFAULT_REX_BINARY);
+});
+
+test("resolveTerminal: explicit tmux/rex win over every env shape", () => {
+	const shapes: Array<{ name: string; env: { TMUX?: string; REX_BLOCK?: string } }> = [
+		{ name: "TMUX only", env: { TMUX: "/tmp/tmux-501/default,123,0" } },
+		{ name: "REX_BLOCK only", env: { REX_BLOCK: "blk-7" } },
+		{ name: "both set (tmux nested in rex)", env: { TMUX: "/tmp/tmux-501/default,123,0", REX_BLOCK: "blk-7" } },
+		{ name: "neither set", env: {} },
+	];
+	for (const shape of shapes) {
+		assert.equal(resolveTerminal("tmux", shape.env), "tmux", shape.name);
+		assert.equal(resolveTerminal("rex", shape.env), "rex", shape.name);
+	}
+});
+
+test("resolveTerminal: auto prefers TMUX over REX_BLOCK and falls back to tmux", () => {
+	assert.equal(resolveTerminal("auto", { TMUX: "sock,1,0" }), "tmux");
+	assert.equal(resolveTerminal("auto", { REX_BLOCK: "blk-7" }), "rex");
+	assert.equal(resolveTerminal("auto", { TMUX: "sock,1,0", REX_BLOCK: "blk-7" }), "tmux");
+	assert.equal(resolveTerminal("auto", {}), "tmux");
+	// Empty strings count as unset.
+	assert.equal(resolveTerminal("auto", { TMUX: "", REX_BLOCK: "blk-7" }), "rex");
+	assert.equal(resolveTerminal("auto", { TMUX: "sock,1,0", REX_BLOCK: "" }), "tmux");
+	assert.equal(resolveTerminal("auto", { TMUX: "", REX_BLOCK: "" }), "tmux");
 });
 
 test("PI_COORDINATOR_DIR overrides baseDir when absolute and warns when relative", () => {
@@ -146,13 +198,21 @@ test("saveConfig writes valid JSON atomically and round-trips empty guardedComma
 			correctionRounds: 5,
 			maxAutomaticMessages: 15,
 			launchMode: "window" as const,
+			terminal: "rex" as const,
+			rexBinary: "/opt/rex/bin/rex",
 			baseDir: join(root, "projects"),
 			guardedCommands: [],
 		};
 		saveConfig(file, cfg);
+		const bytes = readFileSync(file, "utf8");
 		const reloaded = loadConfig(file, { home: root });
 		assert.deepEqual(reloaded.warnings, []);
 		assert.deepEqual(reloaded.config, cfg);
+
+		// Saving what loadConfig read back produces byte-identical terminal/rexBinary fields.
+		const again = join(root, "again", "coordinator.json");
+		saveConfig(again, reloaded.config);
+		assert.equal(readFileSync(again, "utf8"), bytes);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
