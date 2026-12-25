@@ -25,6 +25,7 @@ import {
 	type PanelTab,
 } from "./panel.js";
 import { evaluateSendPolicy, normalizeFindingId } from "./policy.js";
+import { jitteredInterval } from "./poll.js";
 import {
 	buildFreshChildCommand,
 	buildReopenChildCommand,
@@ -201,6 +202,26 @@ export function setRexLauncherForTesting(ops: Partial<RexOps> | null): void {
  */
 export function setTerminalEnvForTesting(env: TerminalEnv | null): void {
 	testTerminalEnv = env ? { TMUX: env.TMUX ?? "", REX_BLOCK: env.REX_BLOCK ?? "" } : null;
+}
+
+/**
+ * RNG seam for the poll scheduler: tests install a deterministic generator
+ * (`jitteredInterval` consumes exactly one value per reschedule). Default
+ * `Math.random`. Null-gated per repo convention; restore with `null`.
+ */
+let rngForTesting: (() => number) | null = null;
+export function setRngForTesting(fn: (() => number) | null): void {
+	rngForTesting = fn;
+}
+function pollRng(): number {
+	return rngForTesting ? rngForTesting() : Math.random();
+}
+// Set by the extension closure at start-up: returns the delay of the most
+// recent reschedule (null before the first one). Test seam; production code
+// never calls it.
+let peekPollDelay: (() => number | null) | null = null;
+export function __peekPollDelayForTesting(): number | null {
+	return peekPollDelay ? peekPollDelay() : null;
 }
 
 function getTerminalEnv(): NodeJS.ProcessEnv {
@@ -403,7 +424,15 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 	let activeCtx: ExtensionContext | null = null;
 	let activeRole: RoleBinding | null = null;
 	let uiPromptDepth = 0;
-	let pollTimer: ReturnType<typeof setInterval> | null = null;
+	let pollTimer: ReturnType<typeof setTimeout> | null = null;
+	// Set by stopPolling so a tick that was already in flight cannot resurrect
+	// the timer when its try/finally reaches the reschedule step.
+	let pollStopped = true;
+	// Delay the most recent reschedule used, read through
+	// __peekPollDelayForTesting so a timer test can assert the scripted rng
+	// values reached the timer.
+	let lastPollDelayMs: number | null = null;
+	peekPollDelay = () => lastPollDelayMs;
 	let pendingMailCount = 0;
 	let reportedCorruptionPath: string | null = null;
 	let interactiveChain: Promise<unknown> = Promise.resolve();
@@ -868,14 +897,29 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 	});
 
 	function stopPolling(): void {
+		pollStopped = true;
 		if (pollTimer) {
-			clearInterval(pollTimer);
+			clearTimeout(pollTimer);
 			pollTimer = null;
 		}
 	}
 
+	/** Schedule the next cycle with a fresh jittered delay, unless stopped.
+	 * Returns the delay used — the test seam reads it; nothing else does. */
+	function scheduleNextPoll(): number | null {
+		if (pollStopped) return null;
+		const delayMs = jitteredInterval(POLL_INTERVAL_MS, pollRng);
+		pollTimer = setTimeout(() => {
+			pollTimer = null;
+			tick();
+		}, delayMs);
+		pollTimer.unref?.();
+		return delayMs;
+	}
+
 	function tick(): void {
-		if (!activeRole || !activeCtx) return;
+		if (pollStopped || !activeRole || !activeCtx) return;
+		try {
 		if (activeRole.role === "coordinator") {
 			// One batched snapshot per cycle answers reconcile, promotion, and the
 			// status refresh below: at most one probe exec per backend (per rex
@@ -888,13 +932,21 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 		}
 		delivery.pollAndDeliver();
 		refreshStatusBar(activeCtx);
+		} finally {
+			// A throwing tick must still schedule the next cycle; a stopped
+			// scheduler must never be resurrected by a tick that was in flight.
+			lastPollDelayMs = scheduleNextPoll();
+		}
 	}
 
 	function startPolling(): void {
 		stopPolling();
 		if (!activeRole) return;
-		pollTimer = setInterval(tick, POLL_INTERVAL_MS);
-		pollTimer.unref?.();
+		// Recursive setTimeout, not setInterval: every cycle draws a fresh
+		// jittered delay from `jitteredInterval`, so the poll does not sit in
+		// lockstep with other fixed timers or with coordinators started at the
+		// same moment. With base 2000 and ratio 0.25 the band is [1500, 2500] ms.
+		pollStopped = false;
 		tick();
 	}
 

@@ -2,15 +2,17 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { COORD_MAIL_CUSTOM_TYPE } from "./delivery.ts";
 import coordinatorExtension, {
 	BUNDLED_SKILLS_DIR,
 	COORD_ROLE_ENTRY_TYPE,
+	__peekPollDelayForTesting,
 	setAgentDirForTesting,
 	setLauncherForTesting,
 	setRexLauncherForTesting,
+	setRngForTesting,
 	setTerminalEnvForTesting,
 } from "./implementation.ts";
 import { SETTING_ROWS } from "./panel.ts";
@@ -2236,6 +2238,132 @@ test("fake-compat pin: a launcher with only isTmuxPaneAlive keeps the two-valued
 		assert.ok(readLogEvents(projDir).some((e) => e.event === "child_marked_offline"));
 	} finally {
 		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+
+const COORD_ROLE = (name: string, root: string, sessionId: string) => ({
+	type: "custom" as const,
+	customType: COORD_ROLE_ENTRY_TYPE,
+	data: {
+		role: "coordinator",
+		projectName: name,
+		projectDir: join(root, "coordinator", name),
+		sessionId,
+	},
+});
+
+function withScriptedRng(values: number[]): () => void {
+	let i = 0;
+	setRngForTesting(() => values[Math.min(i++, values.length - 1)]);
+	return () => setRngForTesting(null);
+}
+
+// --- Poll scheduler: jittered recursive setTimeout (handoff criteria 2-4) ---
+
+test("startPolling runs the first tick synchronously and schedules the follow-up at exactly the base for rng 0.5", async (t) => {
+	const env = setupTempEnv();
+	// Fake timers go live BEFORE the extension is created: the poll's
+	// unref'd recursive timeout then cannot fire on its own, and every cycle
+	// is driven by an explicit tick. Date is pinned so no wall clock creeps
+	// into the cadence rule while the test body runs.
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+	const restore = withScriptedRng([0.5]);
+	try {
+		const coord = createFakePi({
+			sessionId: "sess-sync",
+			cwd: env.root,
+			entries: [COORD_ROLE("syncproj", env.root, "sess-sync")],
+		});
+		await coord.emit("session_start");
+		// The synchronous first tick refreshed the status line already: no
+		// timer had to fire for that under fake clocks.
+		assert.ok(coord.statuses.get("coordinator"), "first tick must run synchronously");
+		assert.equal(__peekPollDelayForTesting(), 2000, "rng 0.5 must schedule exactly the base");
+	} finally {
+		restore();
+		env.cleanup();
+	}
+});
+
+test("successive scheduled delays match the scripted rng values exactly", async (t) => {
+	const env = setupTempEnv();
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+	// rng 0 → 1500, rng 0.8 → 2300, rng 0.25 → 1750, rng 0.5 → 2000.
+	const scripted = [1500, 2300, 1750, 2000];
+	const restore = withScriptedRng([0, 0.8, 0.25, 0.5]);
+	try {
+		const coord = createFakePi({
+			sessionId: "sess-delays",
+			cwd: env.root,
+			entries: [COORD_ROLE("delayproj", env.root, "sess-delays")],
+		});
+		await coord.emit("session_start");
+		assert.equal(__peekPollDelayForTesting(), scripted[0]);
+		for (let i = 1; i < scripted.length; i++) {
+			// Fire the pending timeout exactly at its due time: the callback
+			// schedules the next one while ticking, so each tick lands on the
+			// scripted delay without drift.
+			t.mock.timers.tick(scripted[i - 1]);
+			assert.equal(__peekPollDelayForTesting(), scripted[i], `cycle ${i} delay`);
+		}
+	} finally {
+		restore();
+		env.cleanup();
+	}
+});
+
+test("a throwing tick still schedules the next cycle", async (t) => {
+	const env = setupTempEnv();
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+	const restore = withScriptedRng([0.5]);
+	// An unresolvable project dir makes every tick throw at its first read.
+	process.env.PI_COORD_PROJECT = join(env.baseDir, "gone", "nowhere");
+	process.env.PI_COORD_PROJECT_NAME = "gone";
+	try {
+		const coord = createFakePi({
+			sessionId: "sess-throw",
+			cwd: env.root,
+			entries: [COORD_ROLE("gone", env.root, "sess-throw")],
+		});
+		await coord.emit("session_start");
+		assert.doesNotThrow(() => t.mock.timers.tick(2000), "a throwing tick must not escape the timer");
+		// The failure cleared the status line proof is impossible here (the
+		// tick never got that far), so the cadence is the assertion: the next
+		// timeout was scheduled with a fresh delay.
+		assert.equal(__peekPollDelayForTesting(), 2000, "a later tick is scheduled after a throwing one");
+		// And the loop really turns: the next tick runs (and throws) too.
+		assert.doesNotThrow(() => t.mock.timers.tick(2000));
+		assert.equal(__peekPollDelayForTesting(), 2000);
+	} finally {
+		delete process.env.PI_COORD_PROJECT;
+		delete process.env.PI_COORD_PROJECT_NAME;
+		restore();
+		env.cleanup();
+	}
+});
+
+test("stopPolling and shutdown leave no pending timer: advancing fires no further ticks", async (t) => {
+	const env = setupTempEnv();
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+	const restore = withScriptedRng([0.5]);
+	try {
+		const coord = createFakePi({
+			sessionId: "sess-stop",
+			cwd: env.root,
+			entries: [COORD_ROLE("stopproj", env.root, "sess-stop")],
+		});
+		await coord.emit("session_start");
+		assert.ok(coord.statuses.get("coordinator"));
+		await coord.emit("session_shutdown");
+		// Nothing may be scheduled, and advancing time must not re-create a
+		// status line. Clearing first proves "no further ticks", not "set".
+		coord.statuses.clear();
+		t.mock.timers.tick(60_000);
+		assert.equal(coord.statuses.get("coordinator"), undefined, "no tick after shutdown");
+	} finally {
+		restore();
 		env.cleanup();
 	}
 });
