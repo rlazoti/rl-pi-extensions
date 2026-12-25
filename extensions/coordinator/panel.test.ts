@@ -80,6 +80,7 @@ function makeSnapshot(overrides: Partial<CoordinatorPanelSnapshot> = {}): Coordi
 			maxRunningChildren: 3,
 			correctionRounds: 3,
 			maxAutomaticMessages: 10,
+			stallAfterMs: 840_000,
 			launchMode: "split",
 			terminal: "auto",
 			rexBinary: "",
@@ -298,6 +299,18 @@ function settingsRender(snapshot: CoordinatorPanelSnapshot): string[] {
 	return panel.render(90);
 }
 
+function childrenRender(snapshot: CoordinatorPanelSnapshot): string[] {
+	const actions: CoordinatorPanelActions = {
+		loadSnapshot: () => snapshot,
+		togglePause: async () => "",
+		setChildLevel: async () => "",
+		setChildRounds: async () => "",
+		updateConfig: async () => "Saved",
+	};
+	const panel = new CoordinatorPanel(fakeTui(40).tui, fakeTheme(), actions, () => {}, { initialTab: "children" });
+	return panel.render(90);
+}
+
 test("Terminal backend row shows the setting with its resolved value; help names the resolved backend", () => {
 	const plain = settingsRender(makeSnapshot());
 	assert.ok(plain.some((l) => l.includes("Terminal backend") && l.includes("auto (tmux)")));
@@ -394,6 +407,60 @@ test("Confirm child starts help states that false launches automatically without
 	const joined = panel.render(90).join(" ").replace(/\s+/g, " ");
 	assert.ok(joined.includes("confirmation dialog"), "rendered help names the confirmation dialog");
 	assert.ok(/false\s*=/.test(joined), "rendered help states the false value");
+});
+
+test("PANE column renders stalled for a flagged running child, distinct from live and pane-off", () => {
+	const snap = makeSnapshot({
+		children: [
+			{ record: makeChild("quiet"), paneAlive: true, pendingMail: 0, stalled: true },
+			{ record: makeChild("busy"), paneAlive: true, pendingMail: 0 },
+			{ record: makeChild("gone", { status: "offline" }), paneAlive: false, pendingMail: 0 },
+		],
+	});
+	const lines = childrenRender(snap);
+	const row = (name: string) => lines.find((l) => l.includes(name)) ?? "";
+	assert.ok(row("quiet").includes("stalled"), "flagged child shows the stalled token");
+	assert.ok(!row("quiet").includes("live"), "the token replaces live, never rides beside it");
+	assert.ok(row("busy").includes("live") && !row("busy").includes("stalled"), "unflagged live child stays live");
+	assert.ok(row("gone").includes("pane-off") && !row("gone").includes("stalled"), "offline keeps pane-off");
+});
+
+test("Stall threshold row renders the value, steps by a minute, and shows off at zero", async () => {
+	const snap = makeSnapshot();
+	const saved: CoordinatorConfig[] = [];
+	const actions: CoordinatorPanelActions = {
+		loadSnapshot: () => snap,
+		togglePause: async () => "",
+		setChildLevel: async () => "",
+		setChildRounds: async () => "",
+		updateConfig: async (next) => {
+			snap.config = next;
+			saved.push(next);
+			return "Saved settings.";
+		},
+	};
+	const panel = new CoordinatorPanel(fakeTui(40).tui, fakeTheme(), actions, () => {}, { initialTab: "settings" });
+	for (let i = 0; i < SETTING_ROWS.length && panel.selectedSettingKey !== "stallAfterMs"; i++) {
+		panel.handleInput("j");
+	}
+	assert.equal(panel.selectedSettingKey, "stallAfterMs");
+	assert.ok(panel.render(90).some((l) => l.includes("Stall threshold") && l.includes("840000 ms")));
+
+	panel.handleInput("="); // right: +60000 (1 min)
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(saved.at(-1)?.stallAfterMs, 900_000);
+	panel.handleInput("-"); // left: back to the default
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(saved.at(-1)?.stallAfterMs, 840_000);
+
+	// Zero renders "off" and steps down from the minimum clamp, never below.
+	snap.config = { ...snap.config, stallAfterMs: 0 };
+	assert.ok(panel.render(90).some((l) => l.includes("Stall threshold") && l.includes("off")));
+	const spec = SETTING_ROWS.find((r) => r.key === "stallAfterMs");
+	assert.ok(spec);
+	const help = typeof spec.help === "function" ? spec.help(snap.config, snap) : spec.help;
+	assert.match(help, /cadence-measurement\.md/);
+	assert.match(help, /advisory/i);
 });
 
 test("Non-coordinator session shows Start coordinator prompt and Enter/i returns init action", () => {

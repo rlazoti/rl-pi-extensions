@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -69,12 +69,20 @@ import {
 	countRunningChildren,
 	enqueueMail,
 	findConflictingWorktreeChild,
+	getProjectPaths,
 	hashFileSha256,
 	listPendingMail,
 	mutateProjectState,
 	readProjectState,
 	selectNextForSlot,
 } from "./store.js";
+import {
+	STALL_FLAG_EVENT,
+	decideStall,
+	isStallTagged,
+	isNewStallEpisode,
+	maxActivityMs,
+} from "./stall.js";
 import type {
 	AutonomyLevel,
 	ChildRecord,
@@ -372,12 +380,117 @@ function extractSavedRole(entries: readonly unknown[]): RoleBinding | null {
 	return last;
 }
 
+/** `Date.parse` with a clean null for missing or unparseable stamps. */
+export function parseIsoMs(iso: string | null | undefined): number | null {
+	if (!iso) return null;
+	const t = Date.parse(iso);
+	return Number.isNaN(t) ? null : t;
+}
+
+/** mtime of a session file; a stat failure simply omits the candidate. */
+function statMtimeMs(filePath: string): number | null {
+	try {
+		return statSync(filePath).mtimeMs;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Newest coordinator-log timestamp per child from `.coord/log.jsonl`.
+ * Missing or unreadable files answer "no candidates"; malformed lines are
+ * skipped, never thrown over. `child_stall_flagged` entries are EXCLUDED:
+ * the stall flag is the coordinator's own record, not evidence that the
+ * child did something — counting it would make every flag postpone its own
+ * episode's expiry.
+ */
+export function newestLogTsByChild(projectDir: string): Map<string, number> {
+	const out = new Map<string, number>();
+	let text: string;
+	try {
+		text = readFileSync(getProjectPaths(projectDir).logFile, "utf8");
+	} catch {
+		return out;
+	}
+	for (const line of text.split("\n")) {
+		if (!line.trim()) continue;
+		let entry: unknown;
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!entry || typeof entry !== "object") continue;
+		const e = entry as { ts?: unknown; child?: unknown; event?: unknown };
+		if (typeof e.child !== "string" || !e.child) continue;
+		if (e.event === STALL_FLAG_EVENT) continue;
+		const t = parseIsoMs(typeof e.ts === "string" ? e.ts : null);
+		if (t === null) continue;
+		const cur = out.get(e.child);
+		if (cur === undefined || t > cur) out.set(e.child, t);
+	}
+	return out;
+}
+
+/**
+ * The newest activity point for one child: the record's `updatedAt`, the
+ * session-file mtime when statable, and the newest log entry naming the
+ * child. Null only when every candidate failed — the rule then reads
+ * "active" (nothing to compare against).
+ */
+export function childLastActivityMs(child: ChildRecord, logTsByChild: ReadonlyMap<string, number>): number | null {
+	return maxActivityMs([
+		parseIsoMs(child.updatedAt),
+		child.sessionFile ? statMtimeMs(child.sessionFile) : null,
+		logTsByChild.get(child.name) ?? null,
+	]);
+}
+
+/**
+ * Children earning the advisory ` stalled` tag right now: running, a live
+ * pane per the cycle snapshot, stalled by the threshold, and flagged during
+ * the current episode. The flag is what recorded the live-pane check, so a
+ * stall state the cycle has not flagged yet renders clean; the tag lands at
+ * the latest one poll cycle (≈2 s) after the stall starts and drops the
+ * moment recorded activity is newer than the flag.
+ */
+export function stalledChildNames(
+	state: ProjectState,
+	config: CoordinatorConfig,
+	probes: ReadonlyMap<string, Probe>,
+	nowMs: number,
+	logTsByChild: ReadonlyMap<string, number> = newestLogTsByChild(state.projectDir),
+): Set<string> {
+	const out = new Set<string>();
+	if (config.stallAfterMs <= 0) return out;
+	for (const c of Object.values(state.children)) {
+		if (c.status !== "running") continue;
+		// Only live panes are stall territory: an absent pane belongs to
+		// reconcile, an unknown one to the retry cycle. Neither gets a tag.
+		if (!c.tmuxPaneId || probes.get(c.name) !== "alive") continue;
+		const last = childLastActivityMs(c, logTsByChild);
+		if (
+			isStallTagged({
+				nowMs,
+				lastActivityMs: last,
+				thresholdMs: config.stallAfterMs,
+				stallFlaggedAtMs: parseIsoMs(c.stallFlaggedAt),
+			})
+		) {
+			out.add(c.name);
+		}
+	}
+	return out;
+}
+
 export function formatChildrenTable(
 	state: ProjectState,
 	config: CoordinatorConfig,
 	options: {
 		pendingMailBySlot: ReadonlyMap<string, number>;
 		probeByChild: ReadonlyMap<string, Probe>;
+		/** Names from {@link stalledChildNames}: the only source of the ` stalled` token. */
+		stalledChildNames?: ReadonlySet<string>;
 	},
 ): string {
 	const children = Object.values(state.children).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -402,10 +515,12 @@ export function formatChildrenTable(
 		// ` pane-off` only on an authoritative absence; a failed probe reads ` probe?`.
 		const paneLabel =
 			child.status === "queued" || child.status === "closed" ? "" : probeToken(probe);
+		// The advisory stall tag: its own token, never a re-skinned pane token.
+		const stallLabel = options.stalledChildNames?.has(child.name) ? " stalled" : "";
 		const mailLabel = pending > 0 ? ` mail:${pending}` : "";
 		const summary = child.lastReportSummary ? ` | ${child.lastReportSummary.slice(0, 70)}` : "";
 		header.push(
-			`- ${child.name} | ${child.status}${paneLabel} | level=${child.level} | round ${child.roundsUsed}/${child.maxRounds}${mailLabel} | ${child.worktreePath}${summary}`,
+			`- ${child.name} | ${child.status}${paneLabel}${stallLabel} | level=${child.level} | round ${child.roundsUsed}/${child.maxRounds}${mailLabel} | ${child.worktreePath}${summary}`,
 		);
 	}
 	return header.join("\n");
@@ -434,6 +549,9 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 	let lastPollDelayMs: number | null = null;
 	peekPollDelay = () => lastPollDelayMs;
 	let pendingMailCount = 0;
+	// Children currently carrying the advisory stall tag. Recomputed by
+	// refreshStallState on every coordinator tick; the status line reads it.
+	let stalledChildCount = 0;
 	let reportedCorruptionPath: string | null = null;
 	let interactiveChain: Promise<unknown> = Promise.resolve();
 
@@ -590,10 +708,13 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			const queued = state ? countQueuedChildren(state) : 0;
 			const { config } = readCurrentConfig();
 			const queueTag = queued > 0 ? ` q:${queued}` : "";
+			// ` s:<n>` joins only while at least one child holds the stall tag,
+			// same shape as `q:<n>`; a clean fleet keeps the old byte string.
+			const stallTag = stalledChildCount > 0 ? ` s:${stalledChildCount}` : "";
 			const autoTag = config.confirmChildStarts ? "" : " auto";
 			ctx.ui.setStatus(
 				"coordinator",
-				`coord:${activeRole.projectName} ${running}/${config.maxRunningChildren}${autoTag}${queueTag}${pausedTag}${mailTag}`,
+				`coord:${activeRole.projectName} ${running}/${config.maxRunningChildren}${autoTag}${queueTag}${stallTag}${pausedTag}${mailTag}`,
 			);
 		} else {
 			ctx.ui.setStatus(
@@ -643,6 +764,62 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 	function childProbe(child: ChildRecord, probes: ReadonlyMap<string, Probe>): Probe {
 		if (!child.tmuxPaneId) return "absent";
 		return probes.get(child.name) ?? "unknown";
+	}
+
+	/**
+	 * Stall half of the cycle: flag new episodes, refresh the tag count.
+	 * Runs only with a terminal host (the tag is for live panes and the
+	 * snapshot that proves liveness exists only then) and only when the
+	 * threshold is non-zero — `stallAfterMs: 0` means the stall rule is never
+	 * consulted: no stats, no log scan, no flags, no tags, no events.
+	 */
+	function refreshStallState(role: RoleBinding, probes: ReadonlyMap<string, Probe> | undefined): void {
+		const { config } = readCurrentConfig();
+		if (!probes || config.stallAfterMs <= 0) {
+			stalledChildCount = 0;
+			return;
+		}
+		const state = readStateSafe(role.projectDir, activeCtx);
+		if (!state) {
+			stalledChildCount = 0;
+			return;
+		}
+		const nowMs = Date.now();
+		const logTs = newestLogTsByChild(state.projectDir);
+		let count = 0;
+		for (const c of Object.values(state.children)) {
+			if (c.status !== "running" || childProbe(c, probes) !== "alive") continue;
+			const last = childLastActivityMs(c, logTs);
+			if (decideStall({ nowMs, lastActivityMs: last, thresholdMs: config.stallAfterMs }) !== "stalled") continue;
+			count++;
+			if (!isNewStallEpisode({ lastActivityMs: last, stallFlaggedAtMs: parseIsoMs(c.stallFlaggedAt) })) continue;
+			const flagIso = new Date(nowMs).toISOString();
+			mutateProjectState(role.projectDir, role.projectName, (s) => {
+				const cur = s.children[c.name];
+				// `stallFlaggedAt` is the ONLY field this write touches: `updatedAt`
+				// is the activity signal the episode compares, and `status` stays
+				// untouched too — the tag is advisory and never transitions a child.
+				if (cur && cur.status === "running") cur.stallFlaggedAt = flagIso;
+				return { state: s, result: undefined };
+			});
+			appendLog(role.projectDir, {
+				event: STALL_FLAG_EVENT,
+				actor: "coordinator",
+				child: c.name,
+				details: { thresholdMs: config.stallAfterMs, lastActivityMs: last },
+			});
+		}
+		stalledChildCount = count;
+	}
+
+	/** Stalled set for the table/panel renderers; inert without a terminal host. */
+	function stalledForDisplay(
+		state: ProjectState,
+		config: CoordinatorConfig,
+		probes: ReadonlyMap<string, Probe>,
+	): Set<string> {
+		if (!hasTerminalHost()) return new Set();
+		return stalledChildNames(state, config, probes, Date.now());
 	}
 
 	/**
@@ -929,6 +1106,9 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				? buildLivenessSnapshot(getTerminalOps(readCurrentConfig().config, activeCtx), cycleState)
 				: undefined;
 			promoteQueuedChildren(activeRole, activeCtx, probes);
+			// The stall pass rides the SAME snapshot: no second probe exec, and
+			// the status refresh below reads back the flags this cycle wrote.
+			refreshStallState(activeRole, probes);
 		}
 		delivery.pollAndDeliver();
 		refreshStatusBar(activeCtx);
@@ -1265,6 +1445,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 		reconcileOfflineRunningChildren(activeRole, probes);
 		const state = readStateSafe(activeRole.projectDir, ctx);
 		const pendingMap = state ? getPendingMailMap(state) : new Map<string, number>();
+		const stalledDisplay = state ? stalledForDisplay(state, config, probes) : new Set<string>();
 		const children = state
 			? Object.values(state.children)
 					.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
@@ -1275,6 +1456,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 						// table carries the distinct ` probe?` token instead.
 						paneAlive: childProbe(record, probes) !== "absent",
 						pendingMail: pendingMap.get(record.name) ?? 0,
+						stalled: stalledDisplay.has(record.name),
 					}))
 			: [];
 
@@ -1490,7 +1672,7 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			}
 			notifySafe(
 				ctx,
-				`Settings (${configPath(getAgentDir())}): launchMode=${config.launchMode}, maxRunningChildren=${config.maxRunningChildren}, correctionRounds=${config.correctionRounds}, maxAutomaticMessages=${config.maxAutomaticMessages}, baseDir=${config.baseDir}, confirmChildStarts=${config.confirmChildStarts}`,
+				`Settings (${configPath(getAgentDir())}): launchMode=${config.launchMode}, maxRunningChildren=${config.maxRunningChildren}, correctionRounds=${config.correctionRounds}, maxAutomaticMessages=${config.maxAutomaticMessages}, stallAfterMs=${config.stallAfterMs}, baseDir=${config.baseDir}, confirmChildStarts=${config.confirmChildStarts}`,
 				"info",
 			);
 			return;
@@ -1598,7 +1780,15 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 				reconcileOfflineRunningChildren(activeRole, probes);
 				const state = readStateSafe(activeRole.projectDir, ctx) ?? preState;
 				const pendingMailBySlot = getPendingMailMap(state);
-				notifySafe(ctx, formatChildrenTable(state, config, { pendingMailBySlot, probeByChild: probes }), "info");
+				notifySafe(
+					ctx,
+					formatChildrenTable(state, config, {
+						pendingMailBySlot,
+						probeByChild: probes,
+						stalledChildNames: stalledForDisplay(state, config, probes),
+					}),
+					"info",
+				);
 				return;
 			}
 
@@ -2538,7 +2728,11 @@ export default function coordinatorExtension(pi: ExtensionAPI): void {
 			reconcileOfflineRunningChildren(activeRole, probes);
 			const state = readStateSafe(activeRole.projectDir, ctx) ?? preState;
 			const pendingMailBySlot = getPendingMailMap(state);
-			const text = formatChildrenTable(state, config, { pendingMailBySlot, probeByChild: probes });
+			const text = formatChildrenTable(state, config, {
+				pendingMailBySlot,
+				probeByChild: probes,
+				stalledChildNames: stalledForDisplay(state, config, probes),
+			});
 			return textResult(text, {
 				projectName: state.projectName,
 				paused: state.paused,

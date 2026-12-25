@@ -17,6 +17,19 @@ export const DEFAULT_TERMINAL: TerminalSetting = "auto";
 export const DEFAULT_REX_BINARY = "";
 export const DEFAULT_CONFIRM_CHILD_STARTS = true;
 
+/**
+ * Silence a running, live-pane child tolerates before the advisory ` stalled`
+ * tag appears. The value is derived, not invented: the largest healthy
+ * transcript gap measured on real child sessions (419,744 ms) × safety
+ * factor 2 = 839,488 ms, rounded up to a whole minute — see
+ * `extensions/coordinator/docs/cadence-measurement.md` (lane cadence-measure,
+ * coord-improvements T4). `0` disables the stall check entirely.
+ */
+export const DEFAULT_STALL_AFTER_MS = 840000;
+
+/** Upper bound for `stallAfterMs` (24 h). Past that, use 0 to turn it off. */
+export const MAX_ALLOWED_STALL_AFTER_MS = 86_400_000;
+
 export const MAX_ALLOWED_RUNNING_CHILDREN = 20;
 export const MAX_ALLOWED_ROUNDS = 20;
 export const MAX_ALLOWED_AUTO_MESSAGES = 50;
@@ -35,6 +48,7 @@ export function defaultConfig(home = homedir()): CoordinatorConfig {
 		maxRunningChildren: DEFAULT_MAX_RUNNING_CHILDREN,
 		correctionRounds: DEFAULT_CORRECTION_ROUNDS,
 		maxAutomaticMessages: DEFAULT_MAX_AUTOMATIC_MESSAGES,
+		stallAfterMs: DEFAULT_STALL_AFTER_MS,
 		launchMode: DEFAULT_LAUNCH_MODE,
 		terminal: DEFAULT_TERMINAL,
 		rexBinary: DEFAULT_REX_BINARY,
@@ -88,6 +102,25 @@ function parsePositiveInt(
 	return raw;
 }
 
+/**
+ * `stallAfterMs` differs from the positive-int fields: `0` is a valid,
+ * documented value (it disables the stall check), so this reads the range
+ * [0, MAX_ALLOWED_STALL_AFTER_MS] instead of rejecting it as parsePositiveInt does.
+ */
+function parseStallAfterMs(
+	raw: unknown,
+	field: string,
+	fallback: number,
+	warnings: string[],
+): number {
+	if (raw === undefined) return fallback;
+	if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > MAX_ALLOWED_STALL_AFTER_MS) {
+		warnings.push(`${field} must be an integer between 0 and ${MAX_ALLOWED_STALL_AFTER_MS} (0 disables the stall tag); using default ${fallback}`);
+		return fallback;
+	}
+	return raw;
+}
+
 export function parseConfig(
 	raw: unknown,
 	options: { home?: string; envBaseDir?: string } = {},
@@ -99,6 +132,7 @@ export function parseConfig(
 	let maxRunningChildren = defaults.maxRunningChildren;
 	let correctionRounds = defaults.correctionRounds;
 	let maxAutomaticMessages = defaults.maxAutomaticMessages;
+	let stallAfterMs = defaults.stallAfterMs;
 	let launchMode: LaunchMode = defaults.launchMode;
 	let terminal: TerminalSetting = defaults.terminal;
 	let rexBinary = defaults.rexBinary;
@@ -130,6 +164,12 @@ export function parseConfig(
 				"maxAutomaticMessages",
 				defaults.maxAutomaticMessages,
 				MAX_ALLOWED_AUTO_MESSAGES,
+				warnings,
+			);
+			stallAfterMs = parseStallAfterMs(
+				obj.stallAfterMs,
+				"stallAfterMs",
+				defaults.stallAfterMs,
 				warnings,
 			);
 			if (obj.launchMode !== undefined) {
@@ -230,6 +270,7 @@ export function parseConfig(
 			maxRunningChildren,
 			correctionRounds,
 			maxAutomaticMessages,
+			stallAfterMs,
 			launchMode,
 			terminal,
 			rexBinary,
@@ -285,6 +326,7 @@ export function saveConfig(filePath: string, config: CoordinatorConfig): void {
 		maxRunningChildren: config.maxRunningChildren,
 		correctionRounds: config.correctionRounds,
 		maxAutomaticMessages: config.maxAutomaticMessages,
+		stallAfterMs: config.stallAfterMs,
 		launchMode: config.launchMode,
 		terminal: config.terminal,
 		rexBinary: config.rexBinary,

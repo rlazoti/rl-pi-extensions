@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
@@ -9,14 +9,19 @@ import coordinatorExtension, {
 	BUNDLED_SKILLS_DIR,
 	COORD_ROLE_ENTRY_TYPE,
 	__peekPollDelayForTesting,
+	childLastActivityMs,
+	newestLogTsByChild,
+	parseIsoMs,
 	setAgentDirForTesting,
 	setLauncherForTesting,
 	setRexLauncherForTesting,
 	setRngForTesting,
 	setTerminalEnvForTesting,
+	stalledChildNames,
 } from "./implementation.ts";
 import { SETTING_ROWS } from "./panel.ts";
 import type { Probe } from "./probe-cycle.ts";
+import type { ChildRecord, CoordinatorConfig, ProjectState } from "./types.ts";
 import { buildFreshChildCommand, buildReopenChildCommand } from "./launcher.ts";
 import { listPendingMail, mutateProjectState, readProjectState } from "./store.ts";
 
@@ -2365,5 +2370,316 @@ test("stopPolling and shutdown leave no pending timer: advancing fires no furthe
 	} finally {
 		restore();
 		env.cleanup();
+	}
+});
+
+// ---------------------------------------------------------------------------
+// Stall tagging (stall.ts rule + coordinator cycle wiring)
+// ---------------------------------------------------------------------------
+
+/** Rewrite every existing log entry's ts to `nowMs - ageMs` (simulated quiet time). */
+function backdateLogEntries(projectDir: string, nowMs: number, ageMs = 600_000): void {
+	const file = join(projectDir, ".coord", "log.jsonl");
+	if (!existsSync(file)) return;
+	const iso = new Date(nowMs - ageMs).toISOString();
+	const lines = readFileSync(file, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => {
+			try {
+				const e = JSON.parse(line) as Record<string, unknown>;
+				e.ts = iso;
+				return JSON.stringify(e);
+			} catch {
+				return line;
+			}
+		});
+	writeFileSync(file, lines.length ? lines.join("\n") + "\n" : "", "utf8");
+}
+
+function backdateChild(projectDir: string, projectName: string, childName: string, nowMs: number, ageMs = 600_000): void {
+	mutateProjectState(projectDir, projectName, (s) => {
+		const c = s.children[childName];
+		if (c) c.updatedAt = new Date(nowMs - ageMs).toISOString();
+		return { state: s, result: undefined };
+	});
+}
+
+function stallEvents(projectDir: string): Array<{ event: string; actor: string; child?: string }> {
+	return readLogEvents(projectDir).filter((e) => e.event === "child_stall_flagged");
+}
+
+test("stall: a quiet live child earns one flag event, the stalled token, and the s: status tag", async () => {
+	const env = setupTempEnv();
+	setupBatchTmuxLauncher();
+	const coord = createFakePi({ sessionId: "sess-stall", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init stallproj");
+		const projDir = join(env.baseDir, "stallproj");
+		writeCoordinatorConfig(env.agentDir, { stallAfterMs: 1000 });
+		await startOneChild(coord, env.root, "w1");
+
+		// Ten minutes of silence on every channel the rule reads.
+		const nowMs = Date.now();
+		backdateChild(projDir, "stallproj", "w1", nowMs);
+		backdateLogEntries(projDir, nowMs);
+
+		await runOneTick(coord);
+
+		let events = stallEvents(projDir);
+		assert.equal(events.length, 1, "exactly one flag event");
+		assert.equal(events[0]?.child, "w1");
+		const flagged = readProjectState(projDir)?.children.w1;
+		assert.ok(flagged?.stallFlaggedAt, "stallFlaggedAt persisted");
+		assert.equal(flagged?.status, "running", "the tag NEVER transitions status");
+		assert.equal(flagged?.updatedAt, new Date(nowMs - 600_000).toISOString(), "the flag write leaves updatedAt alone");
+
+		coord.notifications.length = 0;
+		await coord.runCommand("coord", "list");
+		assert.match(coord.notifications.at(-1)?.message ?? "", /- w1 \| running live stalled/);
+		assert.match(coord.statuses.get("coordinator") ?? "", / s:1/);
+
+		// Second cycle, same episode: no second event, tag still shown.
+		await runOneTick(coord);
+		assert.equal(stallEvents(projDir).length, 1, "one log event per stall episode");
+		const res2 = await coord.callTool("child_list");
+		assert.match(res2.content[0].text as string, /- w1 \| running live stalled/);
+
+		// A state write (activity newer than the flag) clears the tag with no event.
+		mutateProjectState(projDir, "stallproj", (s) => {
+			const c = s.children.w1;
+			if (c) c.updatedAt = new Date().toISOString();
+			return { state: s, result: undefined };
+		});
+		await runOneTick(coord);
+		assert.equal(stallEvents(projDir).length, 1, "activity itself logs no stall event");
+		assert.ok(!/ s:/.test(coord.statuses.get("coordinator") ?? ""), "s: tag gone");
+		coord.notifications.length = 0;
+		await coord.runCommand("coord", "list");
+		const clean = coord.notifications.at(-1)?.message ?? "";
+		assert.match(clean, /- w1 \| running live/);
+		assert.ok(!clean.includes("stalled"), clean);
+
+		// Quiet again past the threshold: the NEW episode takes its own event.
+		await new Promise((r) => setTimeout(r, 1200));
+		await runOneTick(coord);
+		assert.equal(stallEvents(projDir).length, 2, "stalling again after activity is a new episode");
+		assert.match(coord.statuses.get("coordinator") ?? "", / s:1/);
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("stall: fresh children stay clean; threshold 0 consults the rule not at all", async () => {
+	const env = setupTempEnv();
+	setupBatchTmuxLauncher();
+	const coord = createFakePi({ sessionId: "sess-stall2", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init stall2proj");
+		const projDir = join(env.baseDir, "stall2proj");
+		writeCoordinatorConfig(env.agentDir, { stallAfterMs: 1000 });
+		await startOneChild(coord, env.root, "w1");
+		const nowMs = Date.now();
+		backdateChild(projDir, "stall2proj", "w1", nowMs);
+		backdateLogEntries(projDir, nowMs);
+		// w2 starts AFTER the backdating: genuinely fresh (recent log entry too).
+		await startOneChild(coord, env.root, "w2");
+
+		await runOneTick(coord);
+		assert.equal(stallEvents(projDir).map((e) => e.child).join(","), "w1", "only the quiet child is flagged");
+		coord.notifications.length = 0;
+		await coord.runCommand("coord", "list");
+		const msg = coord.notifications.at(-1)?.message ?? "";
+		assert.match(msg, /- w1 \| running live stalled/);
+		assert.match(msg, /- w2 \| running live(?! stalled)/);
+		const status = coord.statuses.get("coordinator") ?? "";
+		assert.match(status, / s:1/, status);
+
+		// Threshold 0: the rule is never consulted — tags and events stop, and
+		// the already-set flag stops rendering (a disabled feature shows nothing).
+		writeCoordinatorConfig(env.agentDir, { stallAfterMs: 0 });
+		await runOneTick(coord);
+		coord.notifications.length = 0;
+		await coord.runCommand("coord", "list");
+		const off = coord.notifications.at(-1)?.message ?? "";
+		assert.ok(!off.includes("stalled"), off);
+		assert.ok(!/ s:/.test(coord.statuses.get("coordinator") ?? ""), "s: tag gone at threshold 0");
+		const before = stallEvents(projDir).length;
+		await runOneTick(coord);
+		assert.equal(stallEvents(projDir).length, before, "no new events while disabled");
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+test("stall: no terminal host means the whole feature is inert (no stats, no flags, no tags)", async () => {
+	const env = setupTempEnv();
+	setupBatchTmuxLauncher();
+	const coord = createFakePi({ sessionId: "sess-stall3", cwd: env.root });
+	try {
+		await coord.emit("session_start");
+		await coord.runCommand("coord", "init stall3proj");
+		const projDir = join(env.baseDir, "stall3proj");
+		writeCoordinatorConfig(env.agentDir, { stallAfterMs: 1000 });
+		await startOneChild(coord, env.root, "w1");
+		const nowMs = Date.now();
+		backdateChild(projDir, "stall3proj", "w1", nowMs);
+		backdateLogEntries(projDir, nowMs);
+
+		// The host disappears (pane died with the session): the stall pass has
+		// no liveness evidence, so it must not fire at all.
+		setLauncherForTesting({ isInsideTmux: () => false });
+		setRexLauncherForTesting({ isInsideRex: () => false });
+		await runOneTick(coord);
+		assert.equal(stallEvents(projDir).length, 0, "inert without a terminal host");
+		assert.ok(!/ s:/.test(coord.statuses.get("coordinator") ?? ""));
+	} finally {
+		await coord.emit("session_shutdown");
+		env.cleanup();
+	}
+});
+
+// --- Pure call-site: the three activity candidates over the real filesystem ---
+
+function stallTestConfig(overrides: Partial<CoordinatorConfig> = {}): CoordinatorConfig {
+	return {
+		maxRunningChildren: 3,
+		correctionRounds: 3,
+		maxAutomaticMessages: 10,
+		stallAfterMs: 240_000,
+		launchMode: "split",
+		terminal: "tmux",
+		rexBinary: "",
+		confirmChildStarts: true,
+		baseDir: "/unused",
+		guardedCommands: [],
+		...overrides,
+	};
+}
+
+function stallTestChild(name: string, projectDir: string, overrides: Partial<ChildRecord> = {}): ChildRecord {
+	const now = "2026-01-01T00:00:00.000Z";
+	return {
+		name,
+		handoffPath: "/h.md",
+		handoffSha256: "a".repeat(64),
+		worktreePath: "/wt",
+		readOnly: false,
+		baseSha: "b".repeat(40),
+		level: "bounded",
+		maxRounds: 3,
+		roundsUsed: 0,
+		autoMessagesUsed: 0,
+		seenFindingIds: [],
+		status: "running",
+		sessionId: null,
+		sessionFile: null,
+		tmuxPaneId: "%1",
+		tmuxWindowId: null,
+		createdAt: now,
+		updatedAt: now,
+		...overrides,
+	};
+}
+
+function stallTestState(projectDir: string, children: ChildRecord[]): ProjectState {
+	return {
+		version: 1,
+		projectName: "pure",
+		projectDir,
+		paused: false,
+		coordinator: null,
+		children: Object.fromEntries(children.map((c) => [c.name, c])),
+		createdAt: "2026-01-01T00:00:00.000Z",
+		updatedAt: "2026-01-01T00:00:00.000Z",
+	};
+}
+
+test("stall candidates: session-file mtime and per-child log entries count as activity; failures read as absent", () => {
+	const root = mkdtempSync(join(tmpdir(), "coord-stall-"));
+	try {
+		const projectDir = join(root, "proj");
+		mkdirSync(join(projectDir, ".coord"), { recursive: true });
+		const logFile = join(projectDir, ".coord", "log.jsonl");
+		const nowMs = Date.now();
+		const iso = (ms: number) => new Date(ms).toISOString();
+		const probes = new Map<string, Probe>([["w1", "alive"]]);
+		const cfg = stallTestConfig();
+		const sessionFile = join(root, "session.jsonl");
+		writeFileSync(sessionFile, "{}\n", "utf8");
+		// A just-created file has a fresh mtime; the baseline needs an old one.
+		utimesSync(sessionFile, new Date(nowMs - 600_000), new Date(nowMs - 600_000));
+
+		const mk = (overrides: Partial<ChildRecord> = {}) =>
+			stallTestChild("w1", projectDir, { sessionFile, updatedAt: iso(nowMs - 600_000), stallFlaggedAt: iso(nowMs), ...overrides });
+		const tagged = (logContent?: string, overrides: Partial<ChildRecord> = {}) => {
+			if (logContent !== undefined) writeFileSync(logFile, logContent, "utf8");
+			const state = stallTestState(projectDir, [mk(overrides)]);
+			return stalledChildNames(state, cfg, probes, nowMs).has("w1");
+		};
+
+		// Baseline: only updatedAt, ten minutes old, threshold four.
+		assert.equal(tagged(""), true, "old updatedAt alone stalls");
+
+		// mtime newer than updatedAt, still inside the threshold: active.
+		utimesSync(sessionFile, new Date(nowMs - 60_000), new Date(nowMs - 60_000));
+		assert.equal(tagged(""), false, "a session file touched a minute ago is activity");
+		utimesSync(sessionFile, new Date(nowMs - 600_000), new Date(nowMs - 600_000));
+		assert.equal(tagged(""), true, "an old mtime adds no freshness");
+
+		// A fresh log entry naming the child is activity; one for ANOTHER child is not.
+		assert.equal(tagged(JSON.stringify({ ts: iso(nowMs - 30_000), child: "w1", event: "child_report" }) + "\n"), false);
+		assert.equal(tagged(JSON.stringify({ ts: iso(nowMs - 30_000), child: "w2", event: "child_report" }) + "\n"), true);
+
+		// The coordinator's own flag entry is NOT activity: it must not postpone
+		// the very episode it records.
+		assert.equal(
+			tagged(JSON.stringify({ ts: iso(nowMs - 1_000), child: "w1", event: "child_stall_flagged" }) + "\n"),
+			true,
+			"a flag event never counts as the child's activity",
+		);
+
+		// Garbage and missing files never throw.
+		assert.equal(tagged("not json\n{broken\n\n" + JSON.stringify({ ts: "nonsense", child: "w1" }) + "\n"), true);
+		assert.equal(parseIsoMs("garbage"), null);
+		const missing = stallTestState(join(root, "nowhere"), [mk()]);
+		assert.equal(stalledChildNames(missing, cfg, probes, nowMs).has("w1"), true, "a missing log is simply no candidate");
+
+		// childLastActivityMs takes the max candidate and survives an unstatable file.
+		const ghost = mk({ sessionFile: join(root, "does-not-exist.jsonl") });
+		assert.equal(childLastActivityMs(ghost, new Map()), nowMs - 600_000);
+		assert.equal(newestLogTsByChild(join(root, "nowhere")).size, 0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("stall display needs the episode flag: no flag, a stale flag, a dead or unknown pane, or threshold 0 all stay clean", () => {
+	const root = mkdtempSync(join(tmpdir(), "coord-stall-dsp-"));
+	try {
+		const projectDir = join(root, "proj");
+		mkdirSync(join(projectDir, ".coord"), { recursive: true });
+		const nowMs = Date.now();
+		const iso = (ms: number) => new Date(ms).toISOString();
+		const quiet = { updatedAt: iso(nowMs - 600_000) };
+		const cfg = stallTestConfig();
+
+		const names = (child: Partial<ChildRecord>, probes: ReadonlyMap<string, Probe> = new Map([["w1", "alive" as Probe]])) =>
+			stalledChildNames(stallTestState(projectDir, [stallTestChild("w1", projectDir, { ...quiet, ...child })]), cfg, probes, nowMs);
+
+		assert.equal(names({ stallFlaggedAt: iso(nowMs) }).has("w1"), true, "flagged this episode: tagged");
+		assert.equal(names({}).has("w1"), false, "stalled but the cycle has not flagged yet: clean");
+		assert.equal(names({ stallFlaggedAt: iso(nowMs - 900_000) }).has("w1"), false, "flag older than the newest activity: new episode, not yet flagged");
+		assert.equal(names({ stallFlaggedAt: iso(nowMs) }, new Map([["w1", "unknown" as Probe]])).has("w1"), false, "unknown pane: clean");
+		assert.equal(names({ stallFlaggedAt: iso(nowMs) }, new Map([["w1", "absent" as Probe]])).has("w1"), false, "dead pane belongs to reconcile, not to the tag");
+		assert.equal(names({ stallFlaggedAt: iso(nowMs), tmuxPaneId: null }).has("w1"), false, "no pane id: clean");
+		assert.equal(names({ stallFlaggedAt: iso(nowMs), status: "queued" }).has("w1"), false, "queued: clean");
+		assert.equal(stalledChildNames(stallTestState(projectDir, [stallTestChild("w1", projectDir, { ...quiet, stallFlaggedAt: iso(nowMs) })]), stallTestConfig({ stallAfterMs: 0 }), new Map([["w1", "alive" as Probe]]), nowMs).size, 0, "threshold 0 answers empty");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });

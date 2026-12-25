@@ -36,6 +36,7 @@ Project files live in `~/.pi/coordinator/<project>/` so multiple coordinators ca
 | `maxRunningChildren` | `3` | Maximum children working at the same time per project |
 | `correctionRounds` | `3` | Default correction round budget per child |
 | `maxAutomaticMessages` | `10` | Total automatic message cap per child |
+| `stallAfterMs` | `840000` | Quiet time (live pane, no recorded activity) that tags a running child ` stalled`. Display and log only — never a transition. `0` turns the rule off. See [Stall tagging](#stall-tagging-stallafterms) |
 | `launchMode` | `"split"` | `"split"` opens children as panes in the coordinator window (`main-vertical` layout, keeping one workstream per window); `"window"` opens each child in a detached tmux window or a fresh rex session |
 | `terminal` | `"auto"` | Which terminal runs children: `"auto"` follows the coordinator's own host (`TMUX` wins, else `REX_BLOCK`); `"tmux"` or `"rex"` forces one. No host means launches refuse, naming both |
 | `rexBinary` | `""` (PATH lookup) | Path to the `rex` CLI when it is not on `PATH` (macOS app-bundle fallback applies) |
@@ -142,6 +143,39 @@ re-runs promotion on its own snapshot, so the child is picked up as soon as a pr
 answers. A fake that supplies only `isTmuxPaneAlive` / `isRexBlockAlive` keeps the
 old two-valued semantics: the batched op derives from the boolean, so `false` stays
 an authoritative absence there (see `probeMapFromSingleIdAnswer`).
+
+## Stall tagging (`stallAfterMs`)
+
+A child whose pane is alive but which has recorded nothing for `stallAfterMs` is *stalled*:
+probably waiting on a prompt nobody answers. The tag is **advisory display only**. It never
+changes `ChildRecord.status`, never sends mail, and never interrupts a child. The coordinator
+cannot tell a stall from slow-but-working work, so nothing downstream may read ` stalled` as a
+transition.
+
+- **Rule (`stall.ts`, pure):** a child is evaluated only while `running` with an `alive` pane
+  in the cycle's probe snapshot; `absent`/`unknown` panes belong to reconcile, never to the tag.
+  Activity is the max of three candidates — `ChildRecord.updatedAt`, the session file's mtime
+  (a stat failure just omits that candidate), and the newest `.coord/log.jsonl` entry naming
+  the child. `child_stall_flagged` entries are excluded: the coordinator's own flag is not the
+  child's activity, and counting it would postpone the episode it records. Quiet time above
+  the threshold decides; nothing throws over a missing file or a garbage line.
+- **Episodes:** on a new stall episode the coordinator writes `child.stallFlaggedAt` (that
+  field only — `updatedAt` is the activity signal, so the flag write must not touch it) and
+  appends exactly one `child_stall_flagged` log event. Newer activity than the flag starts a
+  new episode, which earns its own event. Steady-state cycles write nothing.
+- **Display:** the stall pass rides the existing reconcile tick with the **same** probe snapshot
+  — no extra probe exec — and feeds the status line ` s:<n>` tag (present only while some child
+  is tagged, same style as `q:<n>`), the text child table's appended ` stalled` token
+  (`- w1 | running live stalled | …`, distinct from ` live` / ` pane-off` / ` probe?`), and the
+  panel's `stalled` PANE value. The tag appears at the latest one poll cycle (≈2 s) after the
+  stall starts and drops the moment recorded activity is newer than the flag.
+- **Off and inert:** `stallAfterMs: 0` never consults the rule — no stats, no log scan, no
+  flags, no tags, no events. Without a terminal host (no tmux, no rex) the whole feature is
+  inert: the tag is for live panes and the liveness snapshot only exists with a host.
+- **Threshold default:** `840000` ms (14 min) ≈ twice the measured median child report cadence;
+  the measurement, its caveats, and a refresh command are in
+  [`docs/cadence-measurement.md`](docs/cadence-measurement.md). Edit in the JSON file or on the
+  `Stall threshold` row in `/coord settings` (steps by 60000 ms).
 
 ## Safety and limits
 

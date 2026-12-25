@@ -6,6 +6,7 @@ import {
 	MAX_ALLOWED_AUTO_MESSAGES,
 	MAX_ALLOWED_ROUNDS,
 	MAX_ALLOWED_RUNNING_CHILDREN,
+	MAX_ALLOWED_STALL_AFTER_MS,
 	resolveTerminal,
 	type TerminalEnv,
 } from "./config.js";
@@ -19,6 +20,12 @@ export interface PanelChildItem {
 	record: ChildRecord;
 	paneAlive: boolean;
 	pendingMail: number;
+	/**
+	 * Advisory stall tag: running, live pane, quiet past `stallAfterMs`, and
+	 * flagged this episode. The builder computes it; the panel only renders.
+	 * Absent (or false) renders the plain pane tokens.
+	 */
+	stalled?: boolean;
 }
 
 export interface CoordinatorPanelSnapshot {
@@ -113,6 +120,14 @@ export const SETTING_ROWS: readonly SettingRowSpec[] = [
 		label: "Projects folder",
 		help: "Directory where <project>/ handoffs, reports, and .coord/ live (press Enter to edit).",
 		format: (c) => shortenHome(c.baseDir),
+	},
+	{
+		// Placed after Projects folder, NOT between Max automatic messages and
+		// Confirm child starts: an existing pin holds that adjacency.
+		key: "stallAfterMs",
+		label: "Stall threshold",
+		help: "Quiet time (pane live, no recorded activity) that tags a running child stalled. Advisory only. Steps by 60000 (1 min); 0 = off; default 840000 from docs/cadence-measurement.md.",
+		format: (c) => (c.stallAfterMs === 0 ? "off" : `${c.stallAfterMs} ms`),
 	},
 	{
 		key: "guardedCommands",
@@ -341,6 +356,10 @@ export class CoordinatorPanel implements Component, Focusable {
 		} else if (spec.key === "maxAutomaticMessages") {
 			const val = clamp(cur.maxAutomaticMessages + delta, 1, MAX_ALLOWED_AUTO_MESSAGES);
 			if (val !== cur.maxAutomaticMessages) next = { ...cur, maxAutomaticMessages: val };
+		} else if (spec.key === "stallAfterMs") {
+			// Minute steps: the value is a 14-minute-scale timer, not a counter.
+			const val = clamp(cur.stallAfterMs + delta * 60000, 0, MAX_ALLOWED_STALL_AFTER_MS);
+			if (val !== cur.stallAfterMs) next = { ...cur, stallAfterMs: val };
 		} else if (spec.key === "confirmChildStarts") {
 			next = { ...cur, confirmChildStarts: !cur.confirmChildStarts };
 		}
@@ -728,14 +747,25 @@ export class CoordinatorPanel implements Component, Focusable {
 				? this.theme.bold(this.theme.fg("accent", padCell(c.name, nameW)))
 				: this.theme.fg("text", padCell(c.name, nameW));
 			const statusCol = statusDisplay(c.status, this.theme, statusW);
+			// `stalled` replaces `live` in the PANE column: the stall rule only
+			// holds for a live pane, so no liveness information is lost, and the
+			// token stays distinct from live / pane-off / the text table's probe?.
 			const paneRaw =
-				c.status === "queued" || c.status === "closed" ? "-" : item.paneAlive ? "live" : "pane-off";
+				c.status === "queued" || c.status === "closed"
+					? "-"
+					: item.stalled
+						? "stalled"
+						: item.paneAlive
+							? "live"
+							: "pane-off";
 			const paneCol =
 				paneRaw === "live"
 					? this.theme.fg("success", padCell(paneRaw, paneW))
 					: paneRaw === "pane-off"
 						? this.theme.fg("warning", padCell(paneRaw, paneW))
-						: this.theme.fg("dim", padCell(paneRaw, paneW));
+						: paneRaw === "stalled"
+							? this.theme.fg("accent", padCell(paneRaw, paneW))
+							: this.theme.fg("dim", padCell(paneRaw, paneW));
 			const levelCol =
 				c.level === "ask"
 					? this.theme.fg("warning", padCell(c.level, levelW))
@@ -796,7 +826,11 @@ export class CoordinatorPanel implements Component, Focusable {
 				),
 			);
 		}
-		if (budget >= SETTING_ROWS.length + 3) lines.push("");
+		// The blank above the list is a nicety, not a right: with Stall threshold
+		// the list is nine rows, and keeping it at the old slack dropped the
+		// focused row's help to a single truncated line. It now yields whenever
+		// the frame cannot still spare two lines for help beneath the list.
+		if (budget >= SETTING_ROWS.length + 6) lines.push("");
 
 		const labelW = width >= 50 ? 27 : 18;
 		for (let i = 0; i < SETTING_ROWS.length && lines.length < budget; i++) {
@@ -817,7 +851,11 @@ export class CoordinatorPanel implements Component, Focusable {
 		if (focused && lines.length + 2 <= budget) {
 			lines.push("");
 			lines.push(this.divider(width));
-			const helpBudget = Math.max(1, Math.min(2, budget - lines.length));
+			// Ceiling 3, not 2: the settings list grew to nine rows when Stall
+			// threshold joined, and a two-line cap left long helps truncated to one
+			// line at ordinary heights. `budget - lines.length` still caps it, so a
+			// short terminal keeps losing help lines before the footer loses rows.
+			const helpBudget = Math.max(1, Math.min(3, budget - lines.length));
 			const helpText = typeof focused.help === "function" ? focused.help(s.config, s) : focused.help;
 			for (const line of wrapWords(helpText, width, helpBudget)) {
 				lines.push(fit(this.theme.fg("muted", line), width));

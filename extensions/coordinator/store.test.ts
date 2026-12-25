@@ -79,6 +79,31 @@ test("mutateProjectState creates, updates, and persists atomically", () => {
 	}
 });
 
+test("stallFlaggedAt is an optional field that round-trips through the store untouched", () => {
+	const root = makeTempDir();
+	try {
+		const projDir = join(root, "proj-stall");
+		// Absent: an old record keeps no phantom field.
+		mutateProjectState(projDir, "proj-stall", (state) => {
+			state.children.w1 = makeChild({ name: "w1", status: "running" });
+			return { state, result: undefined };
+		});
+		assert.equal("stallFlaggedAt" in (readProjectState(projDir)?.children.w1 ?? {}), false);
+
+		// Present: a plain ISO string survives write, lock, re-read, and clone.
+		mutateProjectState(projDir, "proj-stall", (state) => {
+			const c = state.children.w1!;
+			c.stallFlaggedAt = "2026-12-22T12:10:00.000Z";
+			return { state, result: undefined };
+		});
+		assert.equal(readProjectState(projDir)?.children.w1?.stallFlaggedAt, "2026-12-22T12:10:00.000Z");
+		const raw = readFileSync(join(projDir, ".coord", "project.json"), "utf8");
+		assert.match(raw, /"stallFlaggedAt": "2026-12-22T12:10:00\.000Z"/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("corrupt project.json is preserved aside and throws CoordinatorStoreCorruptionError", () => {
 	const root = makeTempDir();
 	try {

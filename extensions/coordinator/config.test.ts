@@ -11,7 +11,9 @@ import {
 	DEFAULT_MAX_AUTOMATIC_MESSAGES,
 	DEFAULT_MAX_RUNNING_CHILDREN,
 	DEFAULT_REX_BINARY,
+	DEFAULT_STALL_AFTER_MS,
 	DEFAULT_TERMINAL,
+	MAX_ALLOWED_STALL_AFTER_MS,
 	loadConfig,
 	parseConfig,
 	resolveProjectDir,
@@ -28,6 +30,7 @@ test("parseConfig returns defaults when raw input is missing", () => {
 		maxRunningChildren: DEFAULT_MAX_RUNNING_CHILDREN,
 		correctionRounds: DEFAULT_CORRECTION_ROUNDS,
 		maxAutomaticMessages: DEFAULT_MAX_AUTOMATIC_MESSAGES,
+		stallAfterMs: DEFAULT_STALL_AFTER_MS,
 		launchMode: DEFAULT_LAUNCH_MODE,
 		terminal: DEFAULT_TERMINAL,
 		rexBinary: DEFAULT_REX_BINARY,
@@ -43,6 +46,7 @@ test("parseConfig accepts valid overrides, supports empty guardedCommands, and m
 			maxRunningChildren: 5,
 			correctionRounds: 2,
 			maxAutomaticMessages: 12,
+			stallAfterMs: 900000,
 			launchMode: "window",
 			terminal: "rex",
 			rexBinary: "  /opt/rex/bin/rex  ",
@@ -56,6 +60,7 @@ test("parseConfig accepts valid overrides, supports empty guardedCommands, and m
 		maxRunningChildren: 5,
 		correctionRounds: 2,
 		maxAutomaticMessages: 12,
+		stallAfterMs: 900000,
 		launchMode: "window",
 		terminal: "rex",
 		rexBinary: "/opt/rex/bin/rex",
@@ -177,6 +182,61 @@ test("saveConfig->loadConfig round-trips confirmChildStarts=false", () => {
 	}
 });
 
+test("stallAfterMs defaults to the cadence-derived number from docs/cadence-measurement.md", () => {
+	// docs/cadence-measurement.md (lane cadence-measure, T4): largest healthy
+	// transcript gap 419,744 ms × 2 = 839,488 ms → rounded up to a whole
+	// minute → 840000. If the doc's derived default ever changes, this test
+	// and DEFAULT_STALL_AFTER_MS change together.
+	assert.equal(DEFAULT_STALL_AFTER_MS, 840000);
+	const loaded = parseConfig({}, { home: "/Users/alice" });
+	assert.deepEqual(loaded.warnings, []);
+	assert.equal(loaded.config.stallAfterMs, 840000);
+});
+
+test("parseConfig stallAfterMs: 0 is accepted and disables the check; custom values load clean", () => {
+	const off = parseConfig({ stallAfterMs: 0 }, { home: "/Users/alice" });
+	assert.deepEqual(off.warnings, []);
+	assert.equal(off.config.stallAfterMs, 0);
+
+	const custom = parseConfig({ stallAfterMs: 1200000 }, { home: "/Users/alice" });
+	assert.deepEqual(custom.warnings, []);
+	assert.equal(custom.config.stallAfterMs, 1200000);
+
+	const atMax = parseConfig({ stallAfterMs: MAX_ALLOWED_STALL_AFTER_MS }, { home: "/Users/alice" });
+	assert.deepEqual(atMax.warnings, []);
+	assert.equal(atMax.config.stallAfterMs, MAX_ALLOWED_STALL_AFTER_MS);
+});
+
+test("parseConfig stallAfterMs rejects negative, fractional, oversize, and non-number values with a named warning", () => {
+	for (const bad of [-1, -840000, 1.5, "840000", MAX_ALLOWED_STALL_AFTER_MS + 1, null, true]) {
+		const loaded = parseConfig({ stallAfterMs: bad }, { home: "/Users/alice" });
+		assert.equal(loaded.config.stallAfterMs, DEFAULT_STALL_AFTER_MS, JSON.stringify(bad));
+		assert.equal(loaded.warnings.length, 1, JSON.stringify(bad));
+		assert.match(loaded.warnings[0]!, /^stallAfterMs must be an integer between 0 and /);
+		assert.match(loaded.warnings[0]!, /0 disables the stall tag/);
+	}
+});
+
+test("saveConfig->loadConfig round-trips a custom stallAfterMs and 0", () => {
+	const root = mkdtempSync(join(tmpdir(), "coord-cfg-stall-"));
+	try {
+		for (const value of [900000, 0]) {
+			const file = join(root, `coordinator-${value}.json`);
+			const cfg = {
+				...parseConfig({ stallAfterMs: value }, { home: root }).config,
+				baseDir: join(root, "projects"),
+			};
+			saveConfig(file, cfg);
+			assert.match(readFileSync(file, "utf8"), new RegExp(`"stallAfterMs": ${value}`));
+			const reloaded = loadConfig(file, { home: root });
+			assert.deepEqual(reloaded.warnings, []);
+			assert.equal(reloaded.config.stallAfterMs, value);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
 test("PI_COORDINATOR_DIR overrides baseDir when absolute and warns when relative", () => {
 	const ok = parseConfig({ baseDir: "/Users/alice/a" }, { home: "/Users/alice", envBaseDir: "~/env-coord" });
 	assert.equal(ok.config.baseDir, "/Users/alice/env-coord");
@@ -239,6 +299,7 @@ test("saveConfig writes valid JSON atomically and round-trips empty guardedComma
 			maxRunningChildren: 4,
 			correctionRounds: 5,
 			maxAutomaticMessages: 15,
+			stallAfterMs: 840000,
 			launchMode: "window" as const,
 			terminal: "rex" as const,
 			rexBinary: "/opt/rex/bin/rex",

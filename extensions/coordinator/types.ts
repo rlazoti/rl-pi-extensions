@@ -26,6 +26,11 @@ export interface CoordinatorConfig {
 	maxRunningChildren: number;
 	correctionRounds: number;
 	maxAutomaticMessages: number;
+	/**
+	 * Silence (pane alive, no recorded activity) that tags a running child
+	 * ` stalled`. 0 disables the check. See `docs/cadence-measurement.md`.
+	 */
+	stallAfterMs: number;
 	launchMode: LaunchMode;
 	terminal: TerminalSetting;
 	rexBinary: string;
@@ -76,6 +81,13 @@ export interface ChildRecord {
 	lastReportCommit?: string;
 	lastReportPath?: string;
 	lastError?: string;
+	/**
+	 * ISO time of the most recent stall episode flag (`child_stall_flagged`).
+	 * Episode bookkeeping for the advisory stall tag: activity newer than this
+	 * starts a new episode. Never touched by the stall write itself —
+	 * `updatedAt` is the activity signal the rule compares against.
+	 */
+	stallFlaggedAt?: string;
 	createdAt: string;
 	updatedAt: string;
 	closedAt?: string;
