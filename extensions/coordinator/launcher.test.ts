@@ -410,3 +410,130 @@ test("inspectWorktreeForRemoval & removeWorktree: protects primary/readOnly, blo
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("inspectWorktreeForRemoval: detached lane reads as landed when git cherry shows every patch applied", () => {
+	// Fake-runner table over the detached-HEAD path. Call order for a clean detached worktree:
+	// toplevel, git-dir, common-dir, status, rev-parse HEAD, abbrev-ref, for-each-ref,
+	// symbolic-ref (main repo), cherry <branch> <head>.
+	const dir = mkdtempSync(join(tmpdir(), "coord-cherry-fake-"));
+	const head = "a".repeat(40);
+	const wtPath = join(dir, "wt");
+	mkdirSync(wtPath);
+	try {
+		const inspect = (opts: {
+			cherry?: string | Error;
+			symbolic?: string | Error;
+			onBranch?: string;
+		}) => {
+			const fake = recordingRunner([
+				wtPath, // rev-parse --show-toplevel
+				"/main/.git/worktrees/wt", // rev-parse --git-dir
+				"/main/.git", // rev-parse --git-common-dir → mainRepoRoot = /main
+				"", // status --porcelain
+				head, // rev-parse HEAD
+				"HEAD", // --abbrev-ref HEAD → detached
+				opts.onBranch ?? "", // for-each-ref --contains
+				opts.symbolic ?? "main", // symbolic-ref --short HEAD (main repo)
+				opts.cherry ?? "", // git cherry <branch> <head>
+			]);
+			return { insp: inspectWorktreeForRemoval({ worktreePath: wtPath }, fake.run), fake };
+		};
+
+		// All "-" lines: every patch already on the main branch → landed, no reason.
+		const applied = inspect({ cherry: `- 111\n- 222\n` });
+		assert.equal(applied.insp.safe, true);
+		assert.deepEqual(applied.insp.reasons, []);
+
+		// Empty cherry output (lane commit already an ancestor-equivalent) → landed too.
+		const empty = inspect({ cherry: "" });
+		assert.equal(empty.insp.safe, true);
+		assert.deepEqual(empty.insp.reasons, []);
+
+		// Single "+" line → unsafe with the new message naming count and branch.
+		const missing = inspect({ cherry: `+ ${head}\n` });
+		assert.equal(missing.insp.safe, false);
+		assert.deepEqual(missing.insp.reasons, [
+			`1 detached commit(s) with no patch-equivalent on main (${head.slice(0, 8)})`,
+		]);
+		const cherryCall = missing.fake.calls.find((c) => c.args.includes("cherry"));
+		assert.deepEqual(cherryCall?.args, ["-C", wtPath, "cherry", "main", head]);
+		const symCall = missing.fake.calls.find((c) => c.args.includes("symbolic-ref"));
+		assert.deepEqual(symCall?.args, ["-C", "/main", "symbolic-ref", "--short", "HEAD"]);
+
+		// Mixed +/- with blank lines → count equals the "+" lines only.
+		const mixed = inspect({ cherry: `+ ${head}\n\n- bbb\n\n+ ccc\n` });
+		assert.equal(mixed.insp.safe, false);
+		assert.equal(mixed.insp.reasons.length, 1);
+		assert.ok(mixed.insp.reasons[0]!.startsWith("2 detached commit(s) with no patch-equivalent on main"), mixed.insp.reasons[0]!);
+
+		// cherry throws → fail closed with the OLD conservative message.
+		const threw = inspect({ cherry: new Error("cherry exploded") });
+		assert.equal(threw.insp.safe, false);
+		assert.deepEqual(threw.insp.reasons, [`1 detached commit(s) not on any branch (${head.slice(0, 8)})`]);
+
+		// symbolic-ref fails (main repo itself detached) → old message, and cherry never runs.
+		const symFailed = inspect({ symbolic: new Error("detached HEAD") });
+		assert.equal(symFailed.insp.safe, false);
+		assert.match(symFailed.insp.reasons[0]!, /not on any branch/);
+		assert.ok(!symFailed.fake.calls.some((c) => c.args.includes("cherry")), "no cherry exec without an upstream ref");
+
+		// symbolic-ref answers empty → same fail-closed shape.
+		const symEmpty = inspect({ symbolic: "" });
+		assert.match(symEmpty.insp.reasons[0]!, /not on any branch/);
+		assert.ok(!symEmpty.fake.calls.some((c) => c.args.includes("cherry")));
+
+		// onAnyBranch true → the new execs never run (no behavior or cost change).
+		const onBranch = inspect({ onBranch: "refs/heads/integrated" });
+		assert.equal(onBranch.insp.safe, true);
+		assert.ok(!onBranch.fake.calls.some((c) => c.args.includes("cherry") || c.args.includes("symbolic-ref")));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("inspectWorktreeForRemoval: real git — cherry-picked detached lane is landed; never-applied lane still blocks", () => {
+	const root = mkdtempSync(join(tmpdir(), "coord-cherry-real-"));
+	try {
+		const repo = join(root, "repo");
+		mkdirSync(repo, { recursive: true });
+		const git = (cwd: string, ...args: string[]) =>
+			execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+		git(repo, "init", "-q");
+		git(repo, "config", "user.email", "test@example.com");
+		git(repo, "config", "user.name", "Test");
+		writeFileSync(join(repo, "a.txt"), "base\n", "utf8");
+		git(repo, "add", "a.txt");
+		git(repo, "commit", "-q", "-m", "base");
+		const baseSha = git(repo, "rev-parse", "HEAD");
+
+		// Scenario 1: the coordinator's merge shape — cherry-pick -n the lane commit onto the
+		// main branch, then commit with a DIFFERENT (normalized) message. Same content, new SHA.
+		const wtLanded = join(root, "wt-landed");
+		assert.equal(prepareWorktree({ worktreePath: wtLanded, baseSha, createFromRepo: repo }).ok, true);
+		writeFileSync(join(wtLanded, "lane.txt"), "lane work\n", "utf8");
+		git(wtLanded, "add", "lane.txt");
+		git(wtLanded, "commit", "-q", "-m", "feat(lane): original lane message");
+		const laneSha = git(wtLanded, "rev-parse", "HEAD");
+		git(repo, "cherry-pick", "-n", laneSha);
+		git(repo, "commit", "-q", "-m", "docs: normalized landing message");
+
+		const inspLanded = inspectWorktreeForRemoval({ worktreePath: wtLanded, baseSha });
+		assert.equal(inspLanded.eligible, true);
+		assert.equal(inspLanded.safe, true, `expected landed, got: ${inspLanded.reasons.join("; ")}`);
+		assert.deepEqual(inspLanded.reasons, []);
+
+		// Scenario 2: a lane commit never applied upstream → still unsafe, fail-closed.
+		const wtOpen = join(root, "wt-open");
+		assert.equal(prepareWorktree({ worktreePath: wtOpen, baseSha, createFromRepo: repo }).ok, true);
+		writeFileSync(join(wtOpen, "open.txt"), "unapplied work\n", "utf8");
+		git(wtOpen, "add", "open.txt");
+		git(wtOpen, "commit", "-q", "-m", "feat(lane): never applied");
+
+		const inspOpen = inspectWorktreeForRemoval({ worktreePath: wtOpen, baseSha });
+		assert.equal(inspOpen.safe, false);
+		assert.match(inspOpen.reasons[0]!, /1 detached commit\(s\)/);
+		assert.equal(removeWorktree(inspOpen, { force: false }).ok, false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});

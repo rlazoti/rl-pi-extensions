@@ -433,6 +433,7 @@ export function inspectWorktreeForRemoval(
 		};
 	}
 
+	const mainRepoRoot = dirname(gitCommonDir);
 	const reasons: string[] = [];
 
 	// 1. Check dirty / untracked files
@@ -505,16 +506,46 @@ export function inspectWorktreeForRemoval(
 				onAnyBranch = false;
 			}
 			if (!onAnyBranch) {
-				let ahead = 1;
-				if (cleanBase) {
+				// The coordinator merges lanes with `git cherry-pick -n` + a fresh commit, which lands
+				// identical content under a different SHA. Before calling a detached commit lost work,
+				// ask `git cherry` whether its patches are already on the main repo's current branch.
+				let equivalenceChecked = false;
+				let upstreamBranch: string | null = null;
+				try {
+					upstreamBranch = run("git", ["-C", mainRepoRoot, "symbolic-ref", "--short", "HEAD"]).trim() || null;
+				} catch {
+					upstreamBranch = null;
+				}
+				if (upstreamBranch) {
 					try {
-						ahead =
-							Number.parseInt(run("git", ["-C", repoRoot, "rev-list", "--count", `${cleanBase}..HEAD`]), 10) || 1;
+						const cherryOut = run("git", ["-C", repoRoot, "cherry", upstreamBranch, headSha]);
+						const plusCount = cherryOut
+							.split("\n")
+							.map((l) => l.trim())
+							.filter((l) => l.length > 0 && l.startsWith("+"))
+							.length;
+						if (plusCount > 0) {
+							reasons.push(
+								`${plusCount} detached commit(s) with no patch-equivalent on ${upstreamBranch} (${headSha.slice(0, 8)})`,
+							);
+						}
+						equivalenceChecked = true;
 					} catch {
-						ahead = 1;
+						// cherry failed: fall through to the conservative reason (fail closed).
 					}
 				}
-				reasons.push(`${ahead} detached commit(s) not on any branch (${headSha.slice(0, 8)})`);
+				if (!equivalenceChecked) {
+					let ahead = 1;
+					if (cleanBase) {
+						try {
+							ahead =
+								Number.parseInt(run("git", ["-C", repoRoot, "rev-list", "--count", `${cleanBase}..HEAD`]), 10) || 1;
+						} catch {
+							ahead = 1;
+						}
+					}
+					reasons.push(`${ahead} detached commit(s) not on any branch (${headSha.slice(0, 8)})`);
+				}
 			}
 		}
 	}
@@ -524,7 +555,7 @@ export function inspectWorktreeForRemoval(
 		eligible: true,
 		safe: reasons.length === 0,
 		repoRoot,
-		mainRepoRoot: dirname(gitCommonDir),
+		mainRepoRoot,
 		reasons,
 	};
 }
