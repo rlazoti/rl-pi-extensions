@@ -9,11 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **tool-trim:** New component. Removes the unused `source_check` tool (from pi-web-access) from the active tool set at `session_start` and again at `agent_start`; idles when the tool is already inactive. Enable by symlink.
 - **coordinator:** Children now run on Rex as well as tmux. `terminal` (`"auto"` default: a non-empty `TMUX` picks tmux even inside Rex, else a non-empty `REX_BLOCK` picks rex; `"tmux"`/`"rex"` force one) chooses the backend per launch, and `/coord settings` edits it together with `rexBinary`. `launchMode` maps onto rex: `"window"` runs `rex new <project>:<child>` (the child owns a session; close `rex kill`s it), `"split"` runs `rex run -b $REX_BLOCK --split=right --focus=false` (a block beside the coordinator's own, torn down by block close only — it shares the coordinator's session, so a session kill would take the coordinator with it). The child role travels as sorted `--env PI_COORD_*=…` flags over a launch command that keeps the tmux path's `env -u` hygiene string unchanged. Without a host, launches refuse and name both. Limits: no layout rebalance on rex, `--env` values persist with rex terminals across app restore, and a forced-rex `split` without `REX_BLOCK` degrades to one window launch with a warning instead of anchoring on a block that is not the coordinator's. The tmux path is byte-identical to before, pinned by a regression test; 100 coordinator tests.
 - **token-speed:** Provider output counts are preferred by default, with local estimation as fallback.
 
 ### Fixed
 
+- **ask:** The `id` field of a question is optional. A missing or blank id takes a slug of the label; duplicate final ids fail the call, naming both labels, before the panel opens.
 - **token-speed:** Prefill display is disabled; `full` mode now shows decode stats and TTFT only.
 - **token-speed:** Decode accounting now excludes tool-result output and inter-response pauses, and preserves fallback counts when provider usage is missing or zero.
 - **token-speed:** Live TPS no longer spikes to about ten times the real rate when a provider reports a response's whole output count in one late usage report. The snap updates the total only, and a burst into a fresh rate window is read over the full window instead of the 100 ms floor.

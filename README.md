@@ -25,6 +25,7 @@ Personal Pi coding agent extensions, managed as a single package with a TUI for 
 | **[powerline-footer](extensions/powerline-footer/README.md)** | Powerline-style status bar drawn in the editor's top border: seven presets, per-segment theming, `Alt+S` stash with a 12-entry history, model profiles on `Alt+Shift+Tab`, a welcome overlay that says what loaded. Git status is fetched off the render path with a 5s TTL and `GIT_OPTIONAL_LOCKS=0`, so a repaint never blocks or touches your index. The `dev_tree` segment is off until you point it at your own layout (`powerlineDevRoot`) |
 | **[token-speed](extensions/token-speed/README.md)** | Real-time tokens-per-second, time-to-first-token and streaming statistics in the status bar. `/tps` opens the settings menu and `/tps overrides` manages per-provider overrides. Ported from `gsanhueza/pi-token-speed` under its MIT license |
 | **[coordinator](extensions/coordinator/README.md)** | Multi-workstream tmux project coordinator: `/coord` two-tab TUI popup (`Children` + `Settings`), `child_start`/`child_send`/`child_list`/`child_report` tools, automatic detached git worktrees, bounded autonomy correction rounds, idle-only mailbox delivery, safe worktree cleanup, editable `guardedCommands` remote-write guard, and bundled `project-coordinator` skill |
+| **[tool-trim](extensions/tool-trim/README.md)** | Deactivates the unused `source_check` tool from pi-web-access at session start, so it never reaches the model's tool list |
 
 ## Usage
 
