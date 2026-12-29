@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **co-authored-by-ai:** A commit behind git global options (`git -c user.name=n -c user.email=e commit …`, `git -C <dir> commit …`, `--git-dir`, `--work-tree` and friends, attached or spaced values) is now matched and patched; the shape used to escape unattributed and silent (real miss: repo commit `ba58f82`). The matcher walks the options token by token and consumes each value, so `-c commit.gpgsign=false` cannot pose as the subcommand. `commit-tree` and `commit-graph` are no longer patched — the old word-boundary regex matched `commit-tree` and git rejected the appended flag (exit 129). A commit split by a line continuation is now announced once instead of missing silently, and a commit whose first line holds `commit` gets the trailer before the continuation backslash, where it stays an argument. The empty-message refusal reaches option-prefixed commits too.
 - **ask:** The `id` field of a question is optional. A missing or blank id takes a slug of the label; duplicate final ids fail the call, naming both labels, before the panel opens.
 - **token-speed:** Prefill display is disabled; `full` mode now shows decode stats and TTFT only.
 - **token-speed:** Decode accounting now excludes tool-result output and inter-response pauses, and preserves fallback counts when provider usage is missing or zero.

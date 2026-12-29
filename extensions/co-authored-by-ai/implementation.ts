@@ -25,6 +25,18 @@
  *    trailer (interpret-trailer's default is `addIfDifferent`). Skipping it
  *    instead dropped attribution from the common commit-then-amend flow.
  *    Pinned by the real-git tests at the bottom of `implementation.test.ts`.
+ *  - **The gate reads `git <global-options> commit`, not a `git commit`
+ *    substring.** `git -c user.name=n -c user.email=e commit -m x` escaped the
+ *    old adjacency regex entirely — no trailer, no warning — and commit
+ *    `ba58f82` is the proof. The matcher now consumes the option grammar of
+ *    git(1) (`-c`, `-C`, `--git-dir`, `--work-tree`, `--no-pager`, …), so an
+ *    option that takes a separate argument cannot hand its value off as the
+ *    subcommand, and `commit` only counts as a whole token: `git commit-tree`
+ *    used to match `\bgit\s+commit\b` (the `-` is a word boundary), get the
+ *    trailer, and die on `unknown option 'trailer'`. A command that reads as
+ *    a real commit but matches nothing injectable is now a loud warning, not
+ *    a silent return.
+ *
  *  - **The "already has a trailer" guard matches only this extension's own
  *    trailer.** It used to be `/co-authored-by:/i` over the whole command
  *    string, and that is how the extension skipped twelve commits in a row
@@ -57,9 +69,157 @@
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
-import { appendOffset, containsUnquoted, splitShellCommand } from "../shell-command.js";
+import { appendOffset, containsUnquoted, scanShellCommand, splitShellCommand } from "../shell-command.js";
 
-const GIT_COMMIT_RE = /\bgit\s+commit\b/;
+/**
+ * One shell word: unquoted runs, double-quoted text (backslash escapes as
+ * bash honours them), or single-quoted text — and pieces butted together
+ * (`-C"my dir"`) are still the one word bash passes. Separators (`&`, `|`,
+ * `;`), redirection and substitution characters are excluded, so an unquoted
+ * value can never carry a match across a command boundary; inside quotes,
+ * bash hides those characters, so they may appear.
+ */
+const WORD = String.raw`(?:[^\s"'&;|<>()]+|"(?:[^"\\]|\\.)*"|'[^']*')`;
+
+/**
+ * Global options that take a value, written as their own token (`-c`, `-C`,
+ * `--git-dir`, `--work-tree`, `--namespace`, `--config-env`, `--super-prefix`;
+ * git(1) SYNOPSIS). The walker consumes the following token as the value,
+ * which is what keeps `-c commit.gpgsign=false` from offering its value as
+ * the subcommand. An attached value (`-cK=V`, `--git-dir=<d>`) is the same
+ * option written in one token; `--exec-path[=<d>]` takes its value by
+ * attachment only — git's parser never reads a separate token for it — so a
+ * bare `--exec-path` is a flag.
+ */
+const VALUE_OPTION_RE = /^(?:-(?:c|C)|--(?:git-dir|work-tree|namespace|config-env|super-prefix))$/;
+const ATTACHED_VALUE_RE = /^(?:-(?:c|C)=(?![=])|-(?:c|C)[^=]|--(?:git-dir|work-tree|namespace|config-env|super-prefix|exec-path)=)/;
+
+/** Global options that take no value (git(1) SYNOPSIS). */
+const FLAG_OPTION_RE =
+	/^--(?:no-pager|paginate|bare|html-path|man-path|info-path|exec-path|version|help|no-replace-objects|no-optional-locks|no-advice|end-of-options)$|^-[phv]$/;
+
+/**
+ * `git`, its global options, and the `commit` subcommand, walked token by
+ * token. A regex over the whole option run was the first attempt and it
+ * catastrophic-backtracked: the corpus command `git -C <path> status` (no
+ * `commit` anywhere after it) made the option loop's `WORD+` re-split the
+ * long path character by character, tens of seconds per call (corpus record
+ * 3068, measured). A sticky step consumes one strictly-longer prefix per
+ * step, so a miss costs linearly like a hit.
+ *
+ * The lookahead is what `git commit-tree` needs: `\b` matches before a `-`,
+ * so the old boundary regex patched `commit-tree` too, and git rejected the
+ * flag (`unknown option 'trailer'`, exit 129 — measured). Here `commit-tree`
+ * is one whole token that simply is not `commit`.
+ *
+ * Merge commits are exempt from attribution here: `git merge` has no
+ * `--trailer` to append, and attribution lives on content commits
+ * (Rodrigo's ruling, 2026-12-29). The walker names only the `commit`
+ * subcommand, so the exemption is the rule, not an exception to maintain.
+ */
+/**
+ * A `git` token that begins an option walk: the word `git` with a space
+ * after it. The lookahead keeps `github` out; `commit-tree` needs no
+ * lookahead here because the walker compares whole tokens (see
+ * `walkGitOptions`).
+ */
+const GIT_WORD_LOOKAHEAD = "(?=[ \\t])";
+const TOKEN_RE = new RegExp(`[ \\t]+|${WORD}`, "y");
+
+export interface GitCommitMatch {
+	/** Start of the `git` token. */
+	start: number;
+	/** End of the `commit` subcommand token — where a flag may follow. */
+	subEnd: number;
+}
+
+/** One shell word or one run of spaces, matched sticky from `at`. */
+function step(re: RegExp, text: string, at: number): { tok: string; end: number } | null {
+	re.lastIndex = at;
+	const m = re.exec(text);
+	return m === null ? null : { tok: m[0], end: re.lastIndex };
+}
+
+/**
+ * Walk git's global options from just past the `git` token, looking for the
+ * `commit` subcommand. Each step consumes one whole shell word (or gap), so
+ * a miss costs linearly — a regex over the whole option run was the first
+ * attempt and it catastrophic-backtracked on `git -C <long path> status`,
+ * the option loop's `WORD+` re-splitting the path character by character
+ * (tens of seconds per call on corpus record 3068, measured).
+ *
+ * A quoted word classifies as nothing: bash would strip the quotes, but a
+ * whole quoted `"commit"` beside an unquoted `git` is overwhelmingly prose
+ * (`echo git -c x "commit"`), and quoted option names are rarer still.
+ *
+ * Merge commits are exempt from attribution here: `git merge` has no
+ * `--trailer` to append, and attribution lives on content commits
+ * (Rodrigo's ruling, 2026-12-29). The walker names only the `commit`
+ * subcommand, so the exemption is the rule, not an exception to maintain.
+ */
+function walkGitOptions(text: string, gitEnd: number, hidden: Array<[number, number]>): GitCommitMatch | null {
+	const re = new RegExp(TOKEN_RE.source, "y");
+	let at = gitEnd;
+	for (;;) {
+		const gap = step(re, text, at);
+		if (!gap || !/^[ \t]+$/.test(gap.tok)) return null; // `git` with no argument slot
+		const word = step(re, text, gap.end);
+		if (!word) return null;
+		if (word.tok === "commit" && !hidden.some(([qs, qe]) => gap.end < qe && word.end > qs)) {
+			return { start: gitEnd, subEnd: word.end };
+		}
+		if (VALUE_OPTION_RE.test(word.tok)) {
+			// Consume the value word after it — even when the value itself reads
+			// `commit`: bash hands it to `-c`, not to git's subcommand slot.
+			const valueGap = step(re, text, word.end);
+			if (!valueGap || !/^[ \t]+$/.test(valueGap.tok)) return null;
+			const value = step(re, text, valueGap.end);
+			if (!value || /^[ \t]+$/.test(value.tok)) return null;
+			at = value.end;
+			continue;
+		}
+		if (ATTACHED_VALUE_RE.test(word.tok) || FLAG_OPTION_RE.test(word.tok)) {
+			at = word.end;
+			continue;
+		}
+		return null; // some other word: git reads it as the subcommand, and it is not commit
+	}
+}
+
+/**
+ * Find a `git commit` invocation in `text`: a `git` token followed by git's
+ * global options and a whole `commit` token. The two command words must be
+ * code bash would run — outside quotes, comments and here-document bodies —
+ * while an option value between them may be a quoted argument, because an
+ * argument is exactly what a quoted option value is.
+ *
+ * `git` itself must be an unquoted word too: `echo "git commit"` and
+ * `rg 'git -c x commit'` are prose about a commit, and a patch there writes
+ * a flag nobody runs.
+ */
+export function findGitCommit(text: string): GitCommitMatch | null {
+	const { quotedRanges } = scanShellCommand(text);
+	const gitWord = new RegExp(`\\bgit${GIT_WORD_LOOKAHEAD}`, "g");
+	for (let m = gitWord.exec(text); m !== null; m = gitWord.exec(text)) {
+		const start = m.index;
+		const gitEnd = gitWord.lastIndex;
+		if (quotedRanges.some(([qs, qe]) => start < qe && gitEnd > qs)) continue;
+		const hit = walkGitOptions(text, gitEnd, quotedRanges);
+		if (hit) return { start, subEnd: hit.subEnd };
+	}
+	return null;
+}
+
+/**
+ * The gate: does this command invoke `git commit`? Bash folds
+ * backslash-newline line continuations into one line before it reads any
+ * word, so the folding happens first here; `git \<newline>commit -m x` is
+ * one command. What remains of a continuation is the injection's problem,
+ * and the tool_call hook warns loudly when it cannot solve it.
+ */
+export function containsGitCommit(cmd: string): boolean {
+	return findGitCommit(cmd.replace(/\\\n/g, "")) !== null;
+}
 
 const FALLBACK_TRAILER = "Co-authored-by: AI (Pi) <noreply@pi.dev>";
 
@@ -132,7 +292,7 @@ export default function (pi: ExtensionAPI) {
 		const cmd = event.input.command;
 		if (!cmd) return;
 		if (hasOurTrailer(cmd)) return;
-		if (!containsUnquoted(cmd, GIT_COMMIT_RE)) return;
+		if (!containsGitCommit(cmd)) return;
 
 		// Refusing here is the cheap half of the fix. `--trailer` makes an empty
 		// message commit (see `hasOnlyEmptyMessageLiteral`), so patching such a
@@ -149,7 +309,18 @@ export default function (pi: ExtensionAPI) {
 
 		const trailer = buildTrailer(ctx.model ? { name: ctx.model.name, provider: ctx.model.provider } : undefined);
 		const patchedCmd = injectGitTrailer(cmd, trailer);
-		if (patchedCmd === cmd) return; // matched the regex but no segment was patchable
+		if (patchedCmd === cmd) {
+			// The command reads as a git commit but nothing here could place a
+			// trailer — in practice a line continuation joins pieces that
+			// `splitShellCommand` cut apart, and a flag appended to either piece
+			// lands mid-command. A miss must be loud: this commit is going out
+			// without attribution unless someone says otherwise.
+			ctx.ui.notify(
+				"co-authored-by-ai: this command contains a git commit the extension could not add --trailer to, so the commit may lack attribution. Run the commit on one line, or pass --trailer yourself.",
+				"warning",
+			);
+			return;
+		}
 
 		event.input.command = patchedCmd;
 
@@ -222,12 +393,12 @@ export default function (pi: ExtensionAPI) {
  */
 export function hasOnlyEmptyMessageLiteral(cmd: string): boolean {
 	for (const segment of segmentList(cmd)) {
-		const matched = GIT_COMMIT_RE.exec(segment);
-		if (!matched) continue;
+		const found = findGitCommit(segment);
+		if (!found) continue;
 		// Only what follows `git commit` counts: `-c` before it is a config option
 		// (`git -c user.name=x commit`), after it means "reedit this commit's
 		// message", which is a message source like -F.
-		const after = segment.slice(matched.index + matched[0].length);
+		const after = segment.slice(found.subEnd);
 		if (OTHER_MESSAGE_SOURCE_RE.test(after)) return false;
 		const literals = [...after.matchAll(MESSAGE_LITERAL_RE)];
 		if (literals.length > 0 && literals.every((m) => (m[1] ?? "").slice(1, -1).trim() === "")) return true;
@@ -311,16 +482,25 @@ export { containsUnquoted, splitShellCommand };
  * runs to the end of its line, so `git commit -qm x # note` patched at the end
  * would leave the flag inside the comment, where git never sees it and nothing
  * reports the loss.
+ *
+ * A segment ending in a line-continuation backslash gets the flag *before*
+ * the backslash: appended after it, the trailer would turn `commit \`+newline
+ * into `commit \ `+space, where the backslash now escapes a space — git then
+ * takes the literal space as a pathspec and the commit fails.
  */
 export function injectGitTrailer(cmd: string, trailer: string): string {
 	const parts = splitShellCommand(cmd);
 
 	for (let i = 0; i < parts.length; i += 2) {
-		if (containsUnquoted(parts[i], GIT_COMMIT_RE)) {
+		if (findGitCommit(parts[i])) {
 			const at = appendOffset(parts[i]);
 			const head = parts[i].slice(0, at).trimEnd();
 			const tail = parts[i].slice(at);
-			parts[i] = tail ? `${head} --trailer "${trailer}" ${tail}` : `${head} --trailer "${trailer}"`;
+			const backslashes = head.match(/\\+$/);
+			if (!tail && backslashes && backslashes[0].length % 2 === 1) {
+				parts[i] = `${head.slice(0, -1).trimEnd()} --trailer "${trailer}" \\`;
+			}
+			else parts[i] = tail ? `${head} --trailer "${trailer}" ${tail}` : `${head} --trailer "${trailer}"`;
 			return parts.join("");
 		}
 	}

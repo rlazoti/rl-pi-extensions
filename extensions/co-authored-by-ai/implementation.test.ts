@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import {
 	buildTrailer,
+	containsGitCommit,
 	containsUnquoted,
 	hasOnlyEmptyMessageLiteral,
 	hasOurTrailer,
@@ -371,6 +372,109 @@ describe("injectGitTrailer", () => {
 });
 
 // =============================================================================
+// git global options — the shape that made commit ba58f82 escape silently
+// =============================================================================
+
+describe("git global options before the subcommand", () => {
+	it("patches a commit behind each documented option form", () => {
+		for (const command of [
+			// The exact shape of the real miss (repo commit ba58f82, 2026-12-29).
+			'git -c user.name=n -c user.email=e commit -m "x"',
+			"git -c commit.gpgsign=false commit -m x",
+			"git -C /tmp commit -m x",
+			"git --no-pager commit -m x",
+			"git --git-dir /r/.git --work-tree /r commit -m x",
+			"git --git-dir=/r/.git --work-tree=/r commit -m x",
+			"git -cK=V commit -m x",
+		]) {
+			assert.equal(
+				injectGitTrailer(command, TRAILER),
+				`${command} --trailer "${TRAILER}"`,
+				`${command} must carry the trailer`,
+			);
+			assert.equal(containsGitCommit(command), true, command);
+		}
+	});
+
+	it("consumes a separate option value instead of reading it as the subcommand", () => {
+		// The value of `-c` begins with the subcommand's own name here: the first
+		// `commit` token is an argument, the second is what git runs. And a value
+		// that only *begins* like a command must not open the gate for it.
+		assert.equal(containsGitCommit("git -c commit.gpgsign=false commit -m x"), true);
+		assert.equal(containsGitCommit("git -c commit.gpgsign=false status"), false);
+		assert.equal(
+			injectGitTrailer("git -c commit.gpgsign=false status", TRAILER),
+			"git -c commit.gpgsign=false status",
+		);
+	});
+
+	it("patches only the committing segment when an option-bearing chain is split", () => {
+		assert.equal(
+			injectGitTrailer("git add a; git -c k=v commit -m x", TRAILER),
+			`git add a; git -c k=v commit -m x --trailer "${TRAILER}"`,
+		);
+	});
+
+	it("does not patch a different subcommand that starts with commit", () => {
+		// The old boundary regex matched `commit-tree` — `\b` is true before a
+		// `-` — and the trailer it appended made git fail with `unknown option
+		// 'trailer'` (exit 129, measured). A miss is allowed; breaking the
+		// command is not.
+		for (const command of ["git commit-tree abc -m x", "git commit-graph verify", "git commit-tree abc"]) {
+			assert.equal(injectGitTrailer(command, TRAILER), command, command);
+			assert.equal(containsGitCommit(command), false, command);
+		}
+	});
+
+	it("accepts a quoted option value and keeps its separators quoted", () => {
+		// A quoted value is an argument, not code the gate must distrust; and
+		// the scanner already knows a `;` inside quotes hides nothing.
+		assert.equal(
+			injectGitTrailer('git -c "user.name=Mr X" commit -m y', TRAILER),
+			`git -c "user.name=Mr X" commit -m y --trailer "${TRAILER}"`,
+		);
+		assert.equal(
+			injectGitTrailer('git -c "a;b" commit -m x', TRAILER),
+			`git -c "a;b" commit -m x --trailer "${TRAILER}"`,
+		);
+	});
+
+	it("still refuses a git commit that exists only inside quotes", () => {
+		// The span check moved from the whole match to the two command words;
+		// these are the shapes that made the old whole-match check, and they
+		// must stay unpatched.
+		assert.equal(containsGitCommit('echo "git commit"'), false);
+		// The git token inside a quoted run is data even when the trailing
+		// `commit` is not: bash would run one word `git -c k`, not git.
+		assert.equal(containsGitCommit('"git -c k" commit -m x'), false);
+		assert.equal(containsGitCommit('rg "git -c x commit" .'), false);
+		assert.equal(injectGitTrailer('echo git -c x "commit"', TRAILER), 'echo git -c x "commit"');
+		assert.equal(containsGitCommit('echo "git commit -m x"'), false);
+	});
+
+	it("reads a line continuation as one command for the gate", () => {
+		// Bash folds `\`+newline before it reads words, so this is one commit.
+		// The injection cannot place a flag inside it — the pieces were split
+		// apart — and the hook says so loudly (see hooks.test.ts).
+		assert.equal(containsGitCommit("git \\\ncommit -m x"), true);
+		assert.equal(injectGitTrailer("git \\\ncommit -m x", TRAILER), "git \\\ncommit -m x");
+		// Without the backslash the newline separates commands: `commit` alone
+		// is somebody else's program, so this stays a non-event.
+		assert.equal(containsGitCommit("git\ncommit -m x"), false);
+	});
+
+	it("puts the trailer before a continuation backslash, where it stays an argument", () => {
+		// Appended after the backslash, the trailer would turn `commit \`+newline
+		// into `commit \ `+space: the backslash escapes a space and git takes the
+		// literal space as a pathspec (real-git check below proves the join).
+		assert.equal(
+			injectGitTrailer('git commit -q -m x \\\n--author="A <a@b.c>"', TRAILER),
+			`git commit -q -m x --trailer "${TRAILER}" \\\n--author="A <a@b.c>"`,
+		);
+	});
+});
+
+// =============================================================================
 // hasOnlyEmptyMessageLiteral — the check that keeps git's own failure loud
 // =============================================================================
 
@@ -423,6 +527,14 @@ describe("hasOnlyEmptyMessageLiteral", () => {
 		assert.equal(hasOnlyEmptyMessageLiteral('git commit -c HEAD~1 -m ""'), false);
 		// And a -m belonging to another command in the chain is not this commit's.
 		assert.equal(hasOnlyEmptyMessageLiteral('git commit -m "" && echo -m "unrelated"'), true);
+	});
+
+	it("sees the empty literal through global options before the subcommand", () => {
+		// The gate reaches these commits now; the refusal must reach them too.
+		assert.equal(hasOnlyEmptyMessageLiteral('git -c k=v commit -m ""'), true);
+		assert.equal(hasOnlyEmptyMessageLiteral('git -C /repo --no-pager commit -m ""'), true);
+		// A commit-tree never gets patched at all, empty literal or not.
+		assert.equal(hasOnlyEmptyMessageLiteral('git commit-tree abc -m ""'), false);
 	});
 
 	it("does not mistake a -m inside a quoted argument for a message flag", () => {
@@ -670,6 +782,26 @@ describe("real git runs the patched command", { skip: git ? false : "git is not 
 		const { message } = commit('git commit -q -m "fix: the bug"');
 		assert.ok(message.includes(TRAILER), message);
 		assert.equal(trailerCount(message), 1);
+	});
+
+	it("attributes a commit behind git global options", () => {
+		// The patched `-c` command must not just look right: git parses
+		// global options before the subcommand and `--trailer` after it, and
+		// this is the only proof the produced command is a valid one.
+		const { message } = commit('git -c user.name=n -c user.email=e commit -q -m "with options"');
+		assert.ok(message.startsWith("with options\n"), message);
+		assert.equal(trailerCount(message), 1, message);
+	});
+
+	it("attributes a commit whose continued line carries more flags", () => {
+		// The trailer before the backslash: after it, `\ ` would hand git a
+		// literal-space pathspec and the commit would fail. The author proves
+		// bash joined the continued argument into the same git invocation.
+		const { dir, message } = commit('git commit -q -m "continued across a newline" \\\n--author="A <a@b.c>"');
+		assert.ok(message.startsWith("continued across a newline\n"), message);
+		assert.equal(trailerCount(message), 1, message);
+		const author = execFileSync("git", ["log", "-1", "--format=%ae"], { cwd: dir, env: gitEnv(), encoding: "utf8" }).trim();
+		assert.equal(author, "a@b.c", "the continued flag reached git, not a pathspec error");
 	});
 
 	it("keeps a here-document message intact and attributes the commit that reads it", () => {

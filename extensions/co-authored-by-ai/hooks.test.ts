@@ -228,6 +228,57 @@ describe("tool_call patches commits", () => {
 			`git commit -F /tmp/msg.txt --trailer "${TRAILER}"\nrm /tmp/msg.txt`,
 		);
 	});
+
+	it("patches a commit behind git global options — the silent miss that shipped as ba58f82", async () => {
+		// The real command (`git -c user.name=n -c user.email=e commit …`)
+		// matched nothing, patched nothing, and said nothing. A miss that is
+		// possible must be patched; one that is not must be at least loud.
+		for (const command of [
+			'git -c user.name=n -c user.email=e commit -m "x"',
+			"git -c commit.gpgsign=false commit -m x",
+			"git -C /repo commit -m x",
+			"git --no-pager commit -m x",
+			"git --git-dir=/r/.git --work-tree=/r commit -m x",
+		]) {
+			const pi = makePi();
+			const patched = await pi.call(command);
+			assert.ok(patched?.endsWith(`--trailer "${TRAILER}"`), `${command}\n  became: ${patched}`);
+			assert.deepEqual(pi.notes, [], "patching a known commit needs no announcement");
+		}
+		// The chain patched only its commit segment: the trailer sits on the
+		// second segment, so the add segment is byte-identical.
+		const pi = makePi();
+		assert.equal(
+			await pi.call("git add a; git -c k=v commit -m x"),
+			`git add a; git -c k=v commit -m x --trailer "${TRAILER}"`,
+		);
+	});
+
+	it("leaves git commit-tree unpatched and silent", async () => {
+		// commit-tree takes no --trailer (git answers `unknown option 'trailer'`,
+		// exit 129), and it is not a subcommand this extension owes anything to.
+		const pi = makePi();
+		const command = "git commit-tree abc -m x";
+		assert.equal(await pi.call(command), command);
+		assert.deepEqual(pi.notes, [], "a non-commit is not worth a warning");
+		assert.deepEqual(pi.execs, [], "and it does not go near git for one");
+	});
+
+	it("warns exactly once when a real commit has nothing injectable", async () => {
+		// A line continuation makes `git \`+newline+`commit` one bash command —
+		// the gate sees it — but the split pieces take no appended flag, so the
+		// only honest answer left is the warning. The commit must not be
+		// recorded for the after-the-fact check either: nothing was patched.
+		const pi = makePi({ headBefore: "aaaaaaaa", headAfter: "bbbbbbbb", message: `subject\n\n${TRAILER}\n` });
+		const command = "git \\\ncommit -m x";
+		assert.equal(await pi.call(command), command, "the command reaches bash unchanged");
+		assert.equal(pi.notes.length, 1, "the miss is loud, once");
+		assert.equal(pi.notes[0]!.type, "warning");
+		assert.match(pi.notes[0]!.message, /could not add --trailer/);
+		assert.match(pi.notes[0]!.message, /co-authored-by-ai/);
+		assert.deepEqual(pi.execs, [], "no HEAD baseline for a commit it did not touch");
+		assert.equal(await pi.finish(), undefined, "and the result hook has nothing to check");
+	});
 });
 
 // =============================================================================
@@ -272,6 +323,19 @@ describe("tool_call refuses to rescue an empty message", () => {
 			const pi = makePi();
 			assert.match((await pi.call(command)) ?? "", /--trailer "/, command);
 			assert.deepEqual(pi.notes, []);
+		}
+	});
+
+	it("refuses an empty message behind global options too", async () => {
+		// The gate reaches `git -c k=v commit` now; the refusal must reach it
+		// with the same warning, or the hardening would turn git's loud empty-
+		// message failure into the quiet trailer-only commit it exists to stop.
+		for (const command of ['git -c k=v commit -m ""', 'git -C /repo --no-pager commit -m ""']) {
+			const pi = makePi();
+			assert.equal(await pi.call(command), command, `${command} must reach git unpatched`);
+			assert.equal(pi.notes.length, 1);
+			assert.match(pi.notes[0]!.message, /message is empty|--trailer/);
+			assert.equal(pi.notes[0]!.type, "warning");
 		}
 	});
 
