@@ -404,6 +404,30 @@ const ALL_WIDGET_STATUSES: Array<[TaskStatus, string]> = [
 	["blocked", "blocked"], ["failed", "failed"], ["cancelled", "cancelled"],
 ];
 
+/**
+ * The high-priority marker. A painted glyph, not an emoji: a colour emoji
+ * counts as two cells in pi-tui and ignores the theme's colour, so the marker
+ * has to come through the row's own `Paint` to keep its width and its role on
+ * every host. Only `high` pays the two columns; the shift of the odd row out
+ * of the aligned icon column is what the eye reads as the signal.
+ */
+const PRIORITY_MARKER = "▲";
+
+function priorityMarker(task: Task, paint: Paint): string {
+	return task.priority === "high" ? `${paint("error", PRIORITY_MARKER)} ` : "";
+}
+
+/**
+ * The title paint for a non-active row. `pending` is the only status
+ * `paintTitle` leaves unstyled, so a low-priority row with any other status
+ * keeps the paint its status chose; only the plain pending title dims, and the
+ * active row never comes through here at all.
+ */
+function widgetTitle(task: Task, paint: Paint): string {
+	if (task.priority === "low" && task.status === "pending") return paint("dim", oneLine(task.content));
+	return paintTitle(task, false, paint);
+}
+
 function widgetTaskLine(
 	task: Task,
 	tasks: readonly Task[],
@@ -413,6 +437,7 @@ function widgetTaskLine(
 	const active = options.activeIds?.has(task.id) === true && task.status === "in_progress";
 	const pad = `${paint("dim", prefix)} `;
 	const parent = task.parentId && !options.parentVisible ? paint("dim", ` (subtask of #${task.parentId})`) : "";
+	const marker = priorityMarker(task, paint);
 	const icon = rowIcon(task, active, spinner, paint);
 	const owner = task.owner ? paint("dim", ` [${oneLine(task.owner)}]`) : "";
 
@@ -421,14 +446,14 @@ function widgetTaskLine(
 		const activity = oneLine(task.activeForm || "");
 		const elapsed = formatDuration(now - started);
 		const detail = paint("dim", ` (${activity ? `${activity} · ` : ""}${elapsed})`);
-		return `${pad}${icon} ${paint("accent", oneLine(task.content))}${detail}${owner}${parent}`;
+		return `${pad}${marker}${icon} ${paint("accent", oneLine(task.content))}${detail}${owner}${parent}`;
 	}
 
 	const hint =
 		task.status === "pending" || task.status === "blocked" || task.status === "in_progress"
 			? blockerHint(task, tasks, paint)
 			: "";
-	return `${pad}${icon} ${paintTitle(task, false, paint)}${owner}${hint}${parent}`;
+	return `${pad}${marker}${icon} ${widgetTitle(task, paint)}${owner}${hint}${parent}`;
 }
 
 export interface ResultOptions {
