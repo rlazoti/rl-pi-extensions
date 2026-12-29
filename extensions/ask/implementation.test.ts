@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import extension from "./implementation.ts";
+import { normalizeQuestions, slugFromLabel } from "./types.ts";
+import { defaultConfig } from "./config.ts";
 
 type Result = { content: Array<{ text: string }>; details: Record<string, unknown> };
 type Component = { render(width: number): string[]; handleInput(data: string): void };
@@ -254,4 +256,85 @@ test("the transcript renderer names the note beside the question it qualifies", 
 	assert.match(rendered, /Which strategy\?: Fast/);
 	assert.match(rendered, /Which strategy\? note: "asked on the strategy tab"/);
 	assert.match(rendered, /note: "applies to all"/);
+});
+
+// ─── Default question id derived from the label ───────────────────────────────
+//
+// Models omit `id` often enough to fail schema validation, so the field is optional
+// and a missing id takes the slug of the label. An omitted id must never fail the
+// call, and the derived key must be the one the result is keyed by.
+
+test("a question without an id keys its answer by the slug of its label", async () => {
+	const h = harness([" ", "\t", "\r"]);
+	const result = await h.tool.execute("id", {
+		questions: { label: "Pick a model", question: "Which model?", multi: false, options: ["A", "B"] },
+	}, undefined, undefined, h.ctx);
+	assert.deepEqual(JSON.parse(result.content[0].text), {
+		answers: { "pick-a-model": [{ label: "A", value: "A" }] },
+		skipped: [], unanswered: [],
+	});
+});
+
+test("a free-form question without an id keys its answer the same way", async () => {
+	const h = harness();
+	const result = await h.tool.execute("id", {
+		questions: { label: "Why now", question: "Why now?" },
+	}, undefined, undefined, h.ctx);
+	assert.deepEqual(JSON.parse(result.content[0].text).answers, { "why-now": [{ value: "hello", custom: true }] });
+});
+
+test("an explicit id wins over the label slug and passes through unchanged", async () => {
+	const h = harness([" ", "\t", "\r"]);
+	const result = await h.tool.execute("id", {
+		questions: { id: "My Id", label: "Pick a model", question: "Which model?", multi: false, options: ["A", "B"] },
+	}, undefined, undefined, h.ctx);
+	assert.deepEqual(Object.keys(JSON.parse(result.content[0].text).answers), ["My Id"]);
+});
+
+test("an explicit id colliding with a derived one fails, naming both labels", async () => {
+	const h = harness();
+	await assert.rejects(
+		h.tool.execute("id", { questions: [
+			{ id: "choice", label: "Option one", question: "First?", options: ["A"] },
+			{ label: "Choice", question: "Second?", options: ["B"] },
+		] }, undefined, undefined, h.ctx),
+		/Questions "Option one" and "Choice" share the id "choice"/,
+	);
+	assert.deepEqual(h.events, []);
+});
+
+test("two labels slugging to the same id fail before the panel opens", async () => {
+	const h = harness();
+	await assert.rejects(
+		h.tool.execute("id", { questions: [
+			{ label: "Pick a model", question: "Which model?", options: ["A"] },
+			{ label: "pick A model", question: "Which one?", options: ["B"] },
+		] }, undefined, undefined, h.ctx),
+		/Questions "Pick a model" and "pick A model" share the id "pick-a-model"/,
+	);
+	assert.deepEqual(h.events, []);
+});
+
+test("a label with no alphanumeric character fails with the label named", async () => {
+	const h = harness();
+	await assert.rejects(
+		h.tool.execute("id", { questions: { label: "✨", question: "Sparkle?", options: ["A"] } }, undefined, undefined, h.ctx),
+		/label "✨" produces an empty id/,
+	);
+	assert.deepEqual(h.events, []);
+});
+
+test("slugFromLabel collapses, trims and strips by the documented rule", () => {
+	assert.equal(slugFromLabel("Pick a model"), "pick-a-model");
+	assert.equal(slugFromLabel("  Pick -- a  Model!!  "), "pick-a-model");
+	assert.equal(slugFromLabel("-Leading and trailing-"), "leading-and-trailing");
+	assert.equal(slugFromLabel("q1"), "q1");
+	// ASCII alphanumeric only: an accent is not a letter this rule can spell.
+	assert.equal(slugFromLabel("Ünïcode — ok"), "n-code-ok");
+	assert.equal(slugFromLabel("✨"), "");
+});
+
+test("a blank explicit id is no id at all, so the label slug takes it", () => {
+	const [q] = normalizeQuestions({ id: "", label: "Text", question: "Say something" }, defaultConfig);
+	assert.equal(q.id, "text");
 });

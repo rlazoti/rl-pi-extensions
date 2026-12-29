@@ -28,7 +28,7 @@ export default function askExtension(pi: ExtensionAPI) {
 	});
 
 	const AskQuestionSchema = Type.Object({
-		id: Type.String({ description: "Unique identifier for this question" }),
+		id: Type.Optional(Type.String({ description: "Unique identifier; defaults to a slug of label" })),
 		question: Type.String({ description: "The question text" }),
 		label: Type.String({ description: "Short 1-2 word tab label" }),
 		context: Type.Optional(

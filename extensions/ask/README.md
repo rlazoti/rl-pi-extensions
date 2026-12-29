@@ -12,6 +12,7 @@ Unified multi-question interface for gathering user input with single-select, mu
 ## Features
 
 - **Single or multiple questions** — pass one question or an array for tabbed interface
+- **Optional question id** — omit `id`; it defaults to a slug of the label: lowercase, trimmed, each run of non-alphanumeric characters becomes one `-`, leading and trailing `-` removed. Label "Pick a model" keys the answer as `pick-a-model`. Two questions that land on the same final id, or a label whose slug is empty, fail the call with an error naming the labels — ids are never silently renamed
 - **Multi-select** (default) — checkboxes, toggle multiple with Space
 - **Single-select** — radio buttons, Space picks one and deselects previous (`multi: false`)
 - **Structured options** — `{ label, value?, description?, recommended? }`. Omit `value` to return the label. Values must be distinct within each question, including values inferred from strings and labels.
@@ -51,6 +52,19 @@ await ask({
     options: ["Red", "Green", "Blue"]  // becomes { label: "Red", value: "Red" }
   }
 })
+```
+
+### Without an id
+```typescript
+await ask({
+  questions: {
+    label: "Pick a model",
+    question: "Which model?",
+    multi: false,
+    options: ["Alpha", "Beta"]
+  }
+})
+// The result keys the answer under "pick-a-model", the slug of the label
 ```
 
 ### Structured options
