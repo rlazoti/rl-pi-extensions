@@ -57,13 +57,42 @@ export function normalizeOptions(raw: RawOption[] | undefined, questionId = "(un
 	});
 }
 
+/**
+ * Default id for a question that has none: lowercase, trim, each run of
+ * non-alphanumeric characters collapsed to one "-", leading and trailing "-"
+ * stripped. So label "Pick a model" becomes "pick-a-model".
+ */
+export function slugFromLabel(label: string): string {
+	return label
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+}
+
+/**
+ * The id a question will be keyed by. A present, non-empty id passes through
+ * unchanged; anything else takes the slug of the label. A label with no
+ * alphanumeric character yields an empty slug, which cannot key a result, so
+ * it fails here with the label named.
+ */
+function resolveId(raw: any): string {
+	if (typeof raw.id === "string" && raw.id.trim().length > 0) return raw.id;
+	const slug = slugFromLabel(typeof raw.label === "string" ? raw.label : "");
+	if (!slug) {
+		throw new Error(`The label ${JSON.stringify(raw.label)} produces an empty id. Give the question an explicit id.`);
+	}
+	return slug;
+}
+
 export function normalizeQuestion(raw: any, config: AskConfig): QuestionData {
+	const id = resolveId(raw);
 	const q: QuestionData = {
-		id: raw.id,
+		id,
 		question: raw.question,
 		label: raw.label,
 		context: raw.context,
-		options: normalizeOptions(raw.options, raw.id),
+		options: normalizeOptions(raw.options, id),
 	};
 	if (raw.multi === false && config.enableSingleSelect) {
 		q.multi = false;
@@ -74,7 +103,26 @@ export function normalizeQuestion(raw: any, config: AskConfig): QuestionData {
 	return q;
 }
 
+/**
+ * Normalise every question, then reject duplicate final ids. Explicit ids count
+ * for the check too, so an explicit "choice" colliding with a derived one fails
+ * the same way. The error names the duplicated labels: silently suffixing would
+ * key the result under a name nobody asked for.
+ */
 export function normalizeQuestions(raw: any, config: AskConfig): QuestionData[] {
 	const arr = Array.isArray(raw) ? raw : [raw];
-	return arr.map((q: any) => normalizeQuestion(q, config));
+	const questions = arr.map((q: any) => normalizeQuestion(q, config));
+	const seen = new Map<string, string[]>();
+	for (const q of questions) {
+		const labels = seen.get(q.id);
+		if (labels) labels.push(q.label);
+		else seen.set(q.id, [q.label]);
+	}
+	for (const [id, labels] of seen) {
+		if (labels.length > 1) {
+			const names = labels.map((l) => JSON.stringify(l)).join(" and ");
+			throw new Error(`Questions ${names} share the id ${JSON.stringify(id)}. Give each question a distinct id.`);
+		}
+	}
+	return questions;
 }
