@@ -151,8 +151,13 @@ export function priorityLabel(priority: TaskPriority): string {
 	return priority.charAt(0).toUpperCase() + priority.slice(1);
 }
 
+/**
+ * The colour a priority word carries, on the panel row and in the tool result.
+ * `medium` is the default every task starts with, so it gets the quiet role:
+ * a colour that shouts on most rows is a colour that shouts on none.
+ */
 export function priorityRole(priority: TaskPriority): LineRole {
-	return priority === "high" ? "error" : priority === "low" ? "dim" : "warning";
+	return priority === "high" ? "error" : priority === "low" ? "dim" : "muted";
 }
 
 /** `42s`, `3m 20s`, `1h 5m` — long enough to be useful, short enough to fit a row. */

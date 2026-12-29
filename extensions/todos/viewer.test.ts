@@ -30,10 +30,17 @@ function stripAnsi(lines: string[]): string[] {
 	return lines.map((line) => line.replace(/\u001b\[[0-9;]*m/g, "").replace(/\s+$/, ""));
 }
 
-/** The theme's colours are irrelevant to these assertions; its styles are not. */
-function themeMock() {
+/**
+ * The theme's colours are irrelevant to these assertions; its styles are not.
+ * Pass `painted` to keep every (token, text) pair the panel asked for — the
+ * paint-spy that proves a word is not only present but carries a given colour.
+ */
+function themeMock(painted?: Array<[string, string]>) {
 	return {
-		fg: (_token: string, text: string) => text,
+		fg: (token: string, text: string) => {
+			painted?.push([token, text]);
+			return text;
+		},
 		bg: (_token: string, text: string) => text,
 		getBgAnsi: () => "",
 		bold: (text: string) => text,
@@ -60,6 +67,8 @@ interface Options {
 	cols?: number;
 	showCompleted?: boolean;
 	cursor?: number;
+	/** Collect every (token, text) pair the panel paints, to pin colours. */
+	painted?: Array<[string, string]>;
 	/** Override what an action answers — return a promise to hold the panel busy. */
 	act?: (task: Task | undefined, action: TaskAction) => Promise<string | undefined>;
 }
@@ -73,7 +82,7 @@ function harness(tasks: Task[], options: Options = {}) {
 
 	const viewer = new TaskViewer(
 		() => tasks,
-		themeMock(),
+		themeMock(options.painted),
 		{ terminal: { rows: options.rows ?? 40, columns: cols }, requestRender: () => renders.push(1) } as never,
 		(result) => {
 			closeCalls++;
@@ -206,6 +215,33 @@ describe("grouping", () => {
 
 		h.press("t");
 		assert.equal(h.text().includes("Completed"), false);
+	});
+});
+
+describe("priority words on rows", () => {
+	/**
+	 * Ordering the queue by priority is not showing the priority. Until this test
+	 * nothing proved a panel row carried the word at all — a row that dropped the
+	 * fragment kept every ordering test green. The token pins are the colour half:
+	 * `Medium` is what every task starts as, so it paints `muted`, not `warning`.
+	 */
+	it("shows each priority word on its task's row in that priority's colour", () => {
+		const painted: Array<[string, string]> = [];
+		const h = harness(
+			[task({ id: "t1", priority: "high" }), task({ id: "t2", priority: "medium" }), task({ id: "t3", priority: "low" })],
+			{ painted },
+		);
+		const lines = h.lines();
+		const rowFor = (id: string) => lines.find((line) => line.includes(`#${id}`));
+
+		assert.ok(rowFor("t1")?.includes("High"), `the high row shows its word: ${rowFor("t1")}`);
+		assert.ok(rowFor("t2")?.includes("Medium"), `the medium row shows its word: ${rowFor("t2")}`);
+		assert.ok(rowFor("t3")?.includes("Low"), `the low row shows its word: ${rowFor("t3")}`);
+
+		const tokensOf = (word: string) => painted.filter(([, text]) => text === word).map(([token]) => token);
+		assert.deepEqual(tokensOf("High"), ["error"], "high keeps the alert colour");
+		assert.deepEqual(tokensOf("Medium"), ["muted"], "the default priority does not shout");
+		assert.deepEqual(tokensOf("Low"), ["dim"], "low stays background");
 	});
 });
 
