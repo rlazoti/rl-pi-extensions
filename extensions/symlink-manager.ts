@@ -224,6 +224,12 @@ export function getAvailableExtensions(monorepoRoot: string): ExtensionDescripto
 			description: "Project coordinator and child session mailbox in tmux with running limits and remote-write guard",
 			path: join(monorepoRoot, "extensions", "coordinator"),
 		},
+		{
+			name: "tool-trim",
+			label: "tool-trim",
+			description: "Deactivate the unused source_check tool from pi-web-access at session start",
+			path: join(monorepoRoot, "extensions", "tool-trim"),
+		},
 	];
 }
 
