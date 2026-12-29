@@ -33,6 +33,8 @@ exists only to undo the damage the flag does to empty messages
 | `git commit -F m.txt --trailer "Co-authored-by: AI"` | `… --trailer "Co-authored-by: AI" --trailer "…"` — a lookalike is not attribution |
 | `git commit -m "x" --trailer "Co-authored-by: AI (Pi/<model>) <noreply@pi.dev>"` | untouched — that *is* the trailer, whatever model it names |
 | `echo "git commit -m x"`, `node -e '…git commit…'` | untouched — the match has to be outside the quotes |
+| `git -c user.name=n -c user.email=e commit -m "x"` | `… commit -m "x" --trailer "…"` — global options before the subcommand do not hide it |
+| `git commit-tree abc -m x` | untouched — `commit-tree` is not `commit`, and git rejects `--trailer` there |
 | `git commit -m ""` | **untouched on purpose** — see [the empty-message hazard](#the-empty-message-hazard-why-there-are-two-hooks) |
 
 The trailer is **git's own `--trailer` flag**, so git parses it, git places it,
@@ -119,11 +121,25 @@ whatever model they actually used.
   immediate and loud, but the commit does exist until someone amends it — by
   then it is one `git commit --amend -m "…"` away, usually done by the agent that
   read the warning.
-- **`git commit` only, written that way.** `git -c user.name=x commit …`,
-  `git --git-dir=… commit …` and any other global option between `git` and
-  `commit` do not match, and neither does a commit inside `$(…)` or a backtick.
-  The matcher is deliberately narrow: injecting into a command it misread is
-  worse than missing one.
+- **A git global option between `git` and `commit` no longer hides the commit.**
+  `-c k=v`, `-C <dir>`, `--git-dir`, `--work-tree`, `--namespace`, `--config-env`,
+  `--super-prefix`, `--exec-path` and the valueless flags git(1) lists are walked
+  token by token, attached or spaced values both; this is the shape that made a
+  real commit (repo commit `ba58f82`) escape unattributed and silent. What still
+  does not match: a commit inside `$(…)` or a backtick; one inside a quoted
+  script another command runs later (`git rebase --exec '… git commit …'` — the
+  flag belongs to no command there; the old matcher appended it *after* the
+  closing quote and broke the rebase); a quoted option word (`git "-c" k commit`);
+  and `commit` itself written as part of a longer token (`commit-tree`,
+  `commit-graph`). The matcher is deliberately narrow: injecting into a command
+  it misread is worse than missing one.
+- **A commit split by a line continuation is heard, not patched.** Bash folds
+  `\`+newline before words, so `git \`⏎`commit -m x` is one commit — but the
+  segment split already cut the pieces apart, and no position takes an appended
+  flag safely. The hook leaves the command alone and warns once per commit.
+  (`git commit -q \`⏎`-m "x"` is different: `commit` sits whole on the first
+  line, so the trailer goes there, before the backslash — after it, `\ ` would
+  hand git a literal-space pathspec.)
 - **A commit inside a here-document is only seen when a shell runs the body.**
   `bash <<EOF`, `sh -s <<EOF` and `cat <<EOF | bash` count; `ssh host <<EOF`,
   `docker exec -i … sh <<EOF` (the shell is not the first word) and anything
@@ -165,6 +181,17 @@ message in half; and it matches the `git commit` inside
 `|`, `;` and newline while respecting `'…'`, `"…"` (with `\` escapes, as bash
 does) and unterminated quotes, and `containsUnquoted` refuses any match that
 overlaps a quoted region.
+
+**The commit matcher walks words; it does not search for a pattern.**
+`findGitCommit` takes each unquoted `git` word, walks git's global options
+(consuming each option's value word, so `-c commit.gpgsign=false` cannot offer
+its value as the subcommand), and asks for a whole `commit` word. The first
+version was one regex over the option run, and it catastrophic-backtracked:
+`git -C <long path> status` — no `commit` anywhere — made the option loop's
+`WORD+` re-split the path character by character, tens of seconds per call on
+one recorded command (corpus record 3068, measured; the full 12,763-command
+corpus now injects in ~250 ms). A sticky step consumes one strictly-longer
+prefix per step, so a miss costs linearly like a hit.
 
 **Here-document bodies are data.** The body of `cmd <<TAG … TAG` (and `<<-`,
 `<<'TAG'`, `<<"TAG"`, `<<\TAG`) is what `cmd` reads on stdin, so it is never a

@@ -36,7 +36,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { buildTrailer, containsUnquoted, injectGitTrailer } from "./implementation.ts";
+import { buildTrailer, containsGitCommit, containsUnquoted, injectGitTrailer } from "./implementation.ts";
 import { scanShellCommand, splitShellCommand } from "../shell-command.ts";
 
 const REPO = new URL("../..", import.meta.url).pathname;
@@ -46,7 +46,6 @@ const skip = have ? false : `corpus not generated: run node scripts/export-bash-
 
 const TRAILER = buildTrailer({ name: "Corpus Run", provider: "anthropic" });
 const INSERT = ` --trailer "${TRAILER}"`;
-const GIT_COMMIT_RE = /\bgit\s+commit\b/;
 
 interface Record_ {
 	id: string;
@@ -104,8 +103,8 @@ describe("the corpus of real bash commands, through the shared scanner", { skip 
 			if (after === before) continue;
 			patched++;
 			assert.ok(
-				containsUnquoted(before, GIT_COMMIT_RE),
-				`patched a command with no unquoted git commit: ${before.slice(0, 200)}`,
+				containsGitCommit(before),
+				`patched a command with no git commit invocation: ${before.slice(0, 200)}`,
 			);
 			// The flag has to be something bash reads as an argument. Appending it
 			// past a trailing comment would satisfy every other assertion here and
@@ -141,7 +140,7 @@ describe("the corpus of real bash commands, through the shared scanner", { skip 
 
 	it("has enough breadth that the invariants above mean something", () => {
 		assert.ok(records.length > 10_000, `${records.length} commands is too few to claim anything`);
-		const withCommit = records.filter((r) => GIT_COMMIT_RE.test(r.cmd)).length;
+		const withCommit = records.filter((r) => containsGitCommit(r.cmd)).length;
 		const withHeredoc = records.filter((r) => /<<[-~]?-?\s*['"]?[A-Za-z_]/.test(r.cmd)).length;
 		const withComment = records.filter((r) => /(^|\s)#/.test(r.cmd)).length;
 		console.log(`    corpus: ${withCommit} mention git commit · ${withHeredoc} mention << · ${withComment} mention #`);
