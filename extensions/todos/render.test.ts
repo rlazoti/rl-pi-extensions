@@ -23,6 +23,7 @@ import {
 	listForLLM,
 	openBlockers,
 	priorityLabel,
+	priorityRole,
 	plainPaint,
 	rendersSpinner,
 	rowIcon,
@@ -120,6 +121,12 @@ describe("icons, priorities and durations", () => {
 	it("keeps priority words short and distinct", () => {
 		assert.equal(new Set(PRIORITY_WORDS).size, 3);
 		for (const word of PRIORITY_WORDS) assert.ok(word.length <= 6, `${word} is too wide for a row`);
+	});
+
+	it("shouts only on high, because medium is the default", () => {
+		assert.equal(priorityRole("high"), "error");
+		assert.equal(priorityRole("medium"), "muted", "most rows are medium; the warning colour on all of them reads as noise");
+		assert.equal(priorityRole("low"), "dim");
 	});
 
 	it("formats elapsed time in the unit a person reads", () => {
@@ -416,6 +423,20 @@ describe("tool results", () => {
 		assert.equal(collapsed.split("\n").length, 7, "headline, five rows, one overflow line");
 		assert.ok(collapsed.includes("3 more, expand to see them"));
 		assert.equal(expanded.split("\n").length, 9, "expanded is the whole list, no overflow line");
+	});
+
+	it("paints the medium priority word muted, not warning", () => {
+		const rows = toolResultText([task({ id: "t1", priority: "medium" })], { paint: marks }).split("\n");
+		const row = rows[1]!;
+		assert.ok(row.includes("<muted>Medium</>"), `medium row must carry the muted role: ${row}`);
+		assert.equal(row.includes("<warning>Medium</>"), false, "the warning colour was the shout this change removed");
+	});
+
+	it("keeps the other priority colours in the tool result row", () => {
+		const high = toolResultText([task({ id: "t1", priority: "high" })], { paint: marks }).split("\n")[1]!;
+		const low = toolResultText([task({ id: "t1", priority: "low" })], { paint: marks }).split("\n")[1]!;
+		assert.ok(high.includes("<error>High</>"), high);
+		assert.ok(low.includes("<dim>Low</>"), low);
 	});
 });
 
