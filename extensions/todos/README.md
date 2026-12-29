@@ -56,6 +56,12 @@ if the parent is hidden, the row names it instead. A task the agent marked
 widget from the surrounding session. Past the cap, unfinished tasks take priority
 over completed ones and `… and N more` breaks down what was hidden by status.
 
+Priority marks a row without words. A high-priority task carries a `▲` in the
+theme's error colour before its status icon, and that row sits two columns right
+of the others; no column is reserved for it, so the shift is what you see. A
+pending low-priority task dims its title. A medium task carries neither, which
+is most rows.
+
 ### `alt+t` — how many rows the list may take
 
 That budget is yours, because a twelve-task plan is information some of the time and
