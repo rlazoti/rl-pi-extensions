@@ -230,6 +230,12 @@ export function getAvailableExtensions(monorepoRoot: string): ExtensionDescripto
 			description: "Deactivate the unused source_check tool from pi-web-access at session start",
 			path: join(monorepoRoot, "extensions", "tool-trim"),
 		},
+		{
+			name: "scheduled-tasks",
+			label: "scheduled-tasks",
+			description: "Run prompts and shell commands on a schedule while Pi is open",
+			path: join(monorepoRoot, "extensions", "scheduled-tasks"),
+		},
 	];
 }
 

@@ -657,7 +657,7 @@ test("picker: short terminals keep list rows and the footer they can afford", ()
 					`terminal height ${terminalRows} must keep at least five list rows, got ${drawn}`,
 				);
 			}
-			if (terminalRows >= 50) {
+			if (terminalRows >= 52) {
 				assert.equal(drawn, CATALOG_COUNT, `terminal height ${terminalRows} must draw every extension`);
 			}
 		} finally {
