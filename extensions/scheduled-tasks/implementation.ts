@@ -375,7 +375,11 @@ kind prompt needs prompt, kind command needs command. Prompt tasks default to ma
 
 			const now = Date.now();
 			const nextFireAt = resolved.recurrence.nextFire(now);
-			const cwd = params.projectDir?.trim() ? resolve(sessionCwd, params.projectDir.trim()) : sessionCwd;
+			// An unset projectDir leaves cwd empty ON PURPOSE: the command runner
+			// then prefers the configured defaultProjectDir, then this process's
+			// cwd — a hand-set config default must keep working for tasks created
+			// without one.
+			const cwd = params.projectDir?.trim() ? resolve(sessionCwd, params.projectDir.trim()) : "";
 			const record: ScheduleRecord = {
 				id: "",
 				kind,

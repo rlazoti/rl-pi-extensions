@@ -180,7 +180,7 @@ function isStorePathLike(value: unknown): value is string {
 /** `~` and `~/…` expand against home; a relative path resolves against cwd. */
 function expandPath(value: string, cwd: string, home: string): string {
 	const trimmed = value.trim();
-	if (trimmed === "~") return defaultStorePath(home);
+	if (trimmed === "~") return home;
 	if (trimmed.startsWith("~/")) return resolve(home, trimmed.slice(2));
 	return isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed);
 }
@@ -206,6 +206,9 @@ export function resolveStorePath(input: StorePathInput): string | null {
 	const override = env[ENV_VAR];
 	if (override !== undefined) {
 		if (override.trim() === "") return null;
+		// A lone `~` for the store names the default store file, not the home
+		// directory — a directory there could never hold the array.
+		if (override.trim() === "~") return defaultStorePath(home);
 		return expandPath(override, input.cwd, home);
 	}
 	if (isStorePathLike(input.configStorePath)) return expandPath(input.configStorePath!, input.cwd, home);
