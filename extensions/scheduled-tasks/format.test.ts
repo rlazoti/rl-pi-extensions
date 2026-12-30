@@ -14,7 +14,9 @@ import {
 	formatNextFire,
 	formatRelativeTime,
 	formatRunBudget,
+	formatWidgetRow,
 	humanizeDuration,
+	oneDisplayLine,
 	summarizeRecord,
 	wakeHeaderLine,
 } from "./format.ts";
@@ -110,5 +112,89 @@ describe("summarizeRecord", () => {
 describe("wakeHeaderLine", () => {
 	it("names the id and the expression exactly as typed", () => {
 		assert.equal(wakeHeaderLine(record({ id: "ci-sweep", schedule: "30m" })), "[scheduled-task ci-sweep] 30m");
+	});
+});
+
+describe("oneDisplayLine", () => {
+	it("passes plain text through", () => {
+		assert.equal(oneDisplayLine("standup 0 9 * * 1-5"), "standup 0 9 * * 1-5");
+	});
+
+	it("folds a multi-line paste into one terminal row", () => {
+		const pasted = Array.from({ length: 480 }, (_unused, index) => `line ${index}`).join("\n");
+		const line = oneDisplayLine(pasted);
+		assert.equal(line.includes("\n"), false);
+		assert.match(line, /^line 0 line 1 /);
+	});
+
+	it("strips tabs and carriage returns as spaces, escape sequences as nothing", () => {
+		const line = oneDisplayLine("a\tb\rc\u001b[31md\u0007\u0000e");
+		assert.equal(
+			line,
+			"a b cd e",
+			"a CSI sequence painted no glyph, so it leaves no gap; control characters separated words, so they do",
+		);
+	});
+
+	it("collapses runs and trims the ends", () => {
+		assert.equal(oneDisplayLine("  a \n\n  b  "), "a b");
+	});
+
+	it("maps an all-control string to empty, not to invisible whitespace", () => {
+		assert.equal(oneDisplayLine("\n\t\u0000"), "");
+	});
+});
+
+describe("formatWidgetRow", () => {
+	it("is null for an empty store — no row before there is something to count down to", () => {
+		assert.equal(formatWidgetRow([], NOW), null);
+	});
+
+	it("is null when no ACTIVE record has a slot", () => {
+		assert.equal(formatWidgetRow([record({ status: "paused" }), record({ id: "done", status: "completed" })], NOW), null);
+		assert.equal(formatWidgetRow([record({ nextFireAt: null })], NOW), null, "an exhausted recurrence is not a countdown");
+	});
+
+	it("shows the earliest slot among the active records", () => {
+		const row = formatWidgetRow(
+			[record({ id: "late", nextFireAt: NOW + 7_200_000 }), record({ id: "soon", nextFireAt: NOW + 720_000 })],
+			NOW,
+		);
+		assert.equal(row?.text, "⏰ soon in 12m");
+		assert.equal(row?.failing, false);
+	});
+
+	it("reads an overdue slot as waiting, not as negative time", () => {
+		const row = formatWidgetRow([record({ id: "held", nextFireAt: NOW - 1_800_000 })], NOW);
+		assert.equal(row?.text, "⏰ held 30m ago");
+	});
+
+	it("marks the streak only when the SHOWN record is the failing one", () => {
+		const shown = formatWidgetRow([record({ id: "bad", nextFireAt: NOW + 600_000, consecutiveFailures: 2 })], NOW);
+		assert.equal(shown?.text, "⏰ bad in 10m · 2 failing");
+		assert.equal(shown?.failing, true, "the widget paints this row in the alert colour");
+
+		const quietShown = formatWidgetRow(
+			[record({ id: "next", nextFireAt: NOW + 600_000 }), record({ id: "bad", nextFireAt: NOW + 6_000_000, consecutiveFailures: 2 })],
+			NOW,
+		);
+		assert.equal(quietShown?.text, "⏰ next in 10m", "the row shows the next fire; the panel shows everything");
+		assert.equal(quietShown?.failing, false);
+	});
+
+	it("sanitises a hostile id — one element of render() is one terminal row", () => {
+		const row = formatWidgetRow([record({ id: "evil\n\u001b[31mid", nextFireAt: NOW + 60_000 })], NOW);
+		assert.equal(row?.text, "⏰ evil id in 1m");
+	});
+
+	it("ignores records from the other statuses when picking the slot", () => {
+		const row = formatWidgetRow(
+			[
+				record({ id: "paused-soon", status: "paused", nextFireAt: NOW + 60_000 }),
+				record({ id: "live-later", nextFireAt: NOW + 3_600_000 }),
+			],
+			NOW,
+		);
+		assert.equal(row?.text, "⏰ live-later in 1h", "a paused slot will not fire; it is not the next fire");
 	});
 });

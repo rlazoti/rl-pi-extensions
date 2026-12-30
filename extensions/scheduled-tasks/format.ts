@@ -89,3 +89,57 @@ export function summarizeRecord(record: ScheduleRecord, nowMs: number): string {
 export function wakeHeaderLine(record: ScheduleRecord): string {
 	return `[scheduled-task ${record.id}] ${record.schedule}`;
 }
+
+/**
+ * One display line from arbitrary text: every control character (newline,
+ * tab, ESC, DEL, C1) becomes a space, runs of spaces collapse, the ends trim.
+ *
+ * A hand-edited store can carry any bytes in `id`, `schedule`, `prompt`,
+ * `command` or `lastError`, and one element of a component's `render()` is
+ * one terminal row: an element holding a newline is painted as two rows and
+ * shifts everything under it. Render paths sanitise through here.
+ */
+export function oneDisplayLine(text: string): string {
+	return text
+		// CSI sequences first: the parameter bytes are printable, so folding
+		// control characters alone would leave `[31m` as visible garbage.
+		.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+		// eslint-disable-next-line no-control-regex
+		.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+/** The widget row: the text to paint, and whether it is a failing record. */
+export interface WidgetRow {
+	text: string;
+	/** The shown record's failure streak holds it — paint the alert colour. */
+	failing: boolean;
+}
+
+/**
+ * The widget's one row: the earliest slot among the active records, as
+ * `⏰ <id> in 12m`, with a ` · 2 failing` tail while that record's failure
+ * streak holds it.
+ *
+ * Returns null when nothing is counting down: no active record has a slot.
+ * An overdue slot still reads (`in 12m` becomes `12m ago`) — the row says
+ * the fire is waiting, which is what a quiet hold or an in-flight fire looks
+ * like from the editor. A failing record that is not the earliest is not
+ * marked: the row shows the next fire, and the panel shows everything.
+ */
+export function formatWidgetRow(records: readonly ScheduleRecord[], nowMs: number): WidgetRow | null {
+	let next: ScheduleRecord | undefined;
+	let nextAt = Number.POSITIVE_INFINITY;
+	for (const record of records) {
+		if (record.status !== "active" || record.nextFireAt === null) continue;
+		if (record.nextFireAt < nextAt) {
+			next = record;
+			nextAt = record.nextFireAt;
+		}
+	}
+	if (!next) return null;
+	const head = `⏰ ${oneDisplayLine(next.id)} ${formatRelativeTime(nextAt, nowMs)}`;
+	const failing = next.consecutiveFailures > 0;
+	return { text: failing ? `${head} · ${next.consecutiveFailures} failing` : head, failing };
+}
