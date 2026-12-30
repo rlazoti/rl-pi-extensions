@@ -31,6 +31,8 @@ import {
 	scheduleProblemText,
 } from "./implementation.ts";
 import scheduledTasksExtension from "./implementation.ts";
+import { PANEL_HEIGHT_PERCENT } from "./viewer.ts";
+import { WIDGET_KEY } from "./widget.ts";
 import { configFilePath, ENV_VAR } from "./config.ts";
 import type { ScheduleRecord } from "./types.ts";
 
@@ -49,7 +51,11 @@ interface FakeCtx {
 	mode: string;
 	hasUI: boolean;
 	sessionManager: { getSessionId(): string };
-	ui: { notify(message: string, type?: string): void };
+	ui: {
+		notify(message: string, type?: string): void;
+		setWidget(key: string, factory: unknown, options?: unknown): void;
+		custom(factory: unknown, options?: unknown): Promise<undefined>;
+	};
 }
 
 interface Options {
@@ -75,13 +81,28 @@ function harness(options: Options = {}) {
 	}
 	setHomeForTesting(home);
 
-	const handlers = new Map<string, Handler>();
+	const handlers = new Map<string, Handler[]>();
 	const tools = new Map<string, FakeTool>();
 	const notes: { message: string; type?: string }[] = [];
 	const sends: { message: Record<string, unknown>; options?: Record<string, unknown> }[] = [];
+	// Wave 3 capture: the widget registrations and the opened panels, so the
+	// seam's tests can read exactly what the host was handed.
+	const widgets: { key: string; factory: unknown; options?: { placement?: string } }[] = [];
+	const commands = new Map<string, { description: string; handler: (args: string, ctx: FakeCtx) => Promise<void> }>();
+	const panels: { factory: unknown; options?: { overlay?: boolean; overlayOptions?: Record<string, unknown> } }[] = [];
 
 	const pi = {
-		on: (name: string, handler: Handler) => handlers.set(name, handler),
+		on: (name: string, handler: Handler) => {
+			// The host keeps every handler for one event (loader: list.push), and
+			// the wave-3 lane registers its own session_start / tool_result /
+			// session_shutdown after the engine's. The fake must hold both.
+			const list = handlers.get(name) ?? [];
+			list.push(handler);
+			handlers.set(name, list);
+		},
+		registerCommand: (name: string, definition: { description: string; handler: (args: string, ctx: FakeCtx) => Promise<void> }) => {
+			commands.set(name, definition);
+		},
 		registerTool: (tool: FakeTool) => tools.set(tool.name, tool),
 		sendMessage: (message: Record<string, unknown>, opts?: Record<string, unknown>) => sends.push({ message, options: opts }),
 	};
@@ -92,13 +113,24 @@ function harness(options: Options = {}) {
 		mode: "tui",
 		hasUI: true,
 		sessionManager: { getSessionId: () => options.sessionId ?? "session-1" },
-		ui: { notify: (message, type) => notes.push({ message, type }) },
+		ui: {
+			notify: (message, type) => notes.push({ message, type }),
+			setWidget: (key, factory, options) => widgets.push({ key, factory, options: options as { placement?: string } | undefined }),
+			custom: (factory, options) => {
+				panels.push({ factory, options: options as { overlay?: boolean; overlayOptions?: Record<string, unknown> } | undefined });
+				return Promise.resolve(undefined);
+			},
+		},
 	};
 
-	const fire = (name: string, event: Record<string, unknown> = {}) => {
-		const handler = handlers.get(name);
-		assert.ok(handler, `the extension never subscribed to ${name}`);
-		return handler(event, ctx);
+	const fire = async (name: string, event: Record<string, unknown> = {}) => {
+		const list = handlers.get(name);
+		assert.ok(list?.length, `the extension never subscribed to ${name}`);
+		// Registration order, like the host dispatch: the engine's handler runs
+		// before the wave-3 lane's.
+		const results: unknown[] = [];
+		for (const handler of list) results.push(await handler(event, ctx));
+		return results;
 	};
 
 	async function runTool(name: string, params: Record<string, unknown> = {}) {
@@ -119,7 +151,7 @@ function harness(options: Options = {}) {
 	const storeBytes = (): string | null => (existsSync(storePath) ? readFileSync(storePath, "utf8") : null);
 	const warnings = () => notes.filter((note) => note.type === "warning").map((note) => note.message);
 
-	return { cwd, home, storePath, tools, notes, sends, fire, runTool, storeFile, storeBytes, warnings };
+	return { cwd, home, storePath, ctx, tools, notes, sends, fire, runTool, storeFile, storeBytes, warnings, widgets, commands, panels };
 }
 
 // ── environment isolation ────────────────────────────────────────────────────
@@ -632,3 +664,199 @@ describe("the interval drives the pump", () => {
 		assert.doesNotThrow(() => installed[0]!.fn());
 	});
 });
+
+// ── wave 3: the command, the panel and the widget row ───────────────────────────
+
+/**
+ * The seam wiring: the `/scheduled-tasks` command, the overlay it opens, and
+ * the widget row. These tests drive the real extension over the real store
+ * file — the panel and the widget have their own unit tests; what is only
+ * visible here is that the seam reads through `store.load()` (a write behind
+ * the panel shows), that actions go through `store.mutate` (pause keeps the
+ * slot, resume recomputes), and that the row answers the file's shape.
+ */
+
+interface PanelLike {
+	handleInput(data: string): void;
+	render(width: number): string[];
+	view: { closed: boolean; status: string | undefined; detailId: string | null };
+}
+
+const flushAsync = () => new Promise((resolve) => setImmediate(resolve));
+
+const panelTheme = {
+	fg: (_token: string, text: string) => text,
+	bg: (_token: string, text: string) => text,
+	getBgAnsi: () => "",
+	bold: (text: string) => text,
+	strikethrough: (text: string) => text,
+} as never;
+
+function plainTui() {
+	const tui = { terminal: { rows: 40, columns: 80 }, requestRender: () => void tui.paints.push(1), paints: [] as number[] };
+	return tui;
+}
+
+async function openPanel(h: ReturnType<typeof harness>): Promise<PanelLike> {
+	const command = h.commands.get("scheduled-tasks");
+	assert.ok(command, "the extension registered no /scheduled-tasks command");
+	await command!.handler("", h.ctx);
+	assert.equal(h.panels.length, 1, "the command opened exactly one panel");
+	const factory = h.panels[0]!.factory as (tui: unknown, theme: unknown, kb: unknown, done: () => void) => PanelLike;
+	return factory(plainTui(), panelTheme, {}, () => {});
+}
+
+const panelText = (panel: PanelLike): string =>
+	panel
+		.render(80)
+		.map((line) => line.replace(/\u001b\[[0-9;]*m/g, ""))
+		.join("\n");
+
+describe("wave 3: the command, the panel and the widget row", () => {
+	it("registers /scheduled-tasks the moment the extension loads", () => {
+		const h = harness();
+		const command = h.commands.get("scheduled-tasks");
+		assert.ok(command);
+		assert.match(command!.description, /panel/i);
+	});
+
+	it("a session without a UI answers the list in one message and opens no panel", async () => {
+		const h = harness();
+		await h.fire("session_start");
+		await h.runTool("scheduled_task_create", { name: "standup", schedule: "30m", kind: "command", command: "echo hi" });
+		h.ctx.hasUI = false;
+		await h.commands.get("scheduled-tasks")!.handler("", h.ctx);
+		assert.equal(h.panels.length, 0);
+		const answer = h.notes.at(-1)!;
+		assert.equal(answer.type, "info");
+		assert.match(answer.message, /standup/);
+		assert.match(answer.message, /30m/);
+		assert.equal(answer.message.includes("\n"), false, "a message, not a pasted panel");
+	});
+
+	it("while the guard refuses, the command answers one warning line", async () => {
+		const h = harness({ config: { enabled: false } });
+		await h.fire("session_start");
+		const command = h.commands.get("scheduled-tasks")!;
+		await command.handler("", h.ctx);
+		assert.equal(h.panels.length, 0, "no panel over a store that was never opened");
+		assert.equal(h.widgets.length, 0, "no row over a store that was never opened");
+		const refusal = h.notes.at(-1)!;
+		assert.equal(refusal.type, "warning");
+		assert.match(refusal.message, /scheduled-tasks/);
+	});
+
+	it("tells the host the overlay cap the viewer budgets its rows with", async () => {
+		const h = harness();
+		await h.fire("session_start");
+		await h.runTool("scheduled_task_create", { name: "sweep", schedule: "1h", kind: "command", command: "npm test" });
+		await openPanel(h);
+		const options = h.panels[0]!.options!;
+		assert.equal(options.overlay, true);
+		assert.equal(options.overlayOptions?.maxHeight, `${PANEL_HEIGHT_PERCENT}%`, "one number for the cap and the budget");
+	});
+
+	it("reads the file on every render: a write behind the panel shows without a reload", async () => {
+		const h = harness();
+		seed(h, { id: "alpha" });
+		await h.fire("session_start");
+		const panel = await openPanel(h);
+		assert.match(panelText(panel), /alpha/);
+		seed(h, { id: "beta" }); // another Pi process rewrote the store
+		assert.match(panelText(panel), /beta/);
+		assert.equal(panelText(panel).includes("alpha"), false);
+	});
+
+	it("p pauses and keeps the stored slot byte-identical", async () => {
+		const h = harness();
+		const slot = Date.now() - 3_600_000;
+		seed(h, { id: "alpha", nextFireAt: slot });
+		await h.fire("session_start");
+		const panel = await openPanel(h);
+		panel.handleInput("p");
+		await flushAsync();
+		const [record] = h.storeFile();
+		assert.equal(record!.status, "paused");
+		assert.equal(record!.nextFireAt, slot, "the pause keeps the slot, unread, for the resume");
+		assert.match(panel.view.status ?? "", /Paused alpha/);
+	});
+
+	it("resume recomputes the slot from now: a paused stretch never replays", async () => {
+		const h = harness();
+		const oldSlot = Date.now() - 7_200_000;
+		seed(h, { id: "alpha", status: "paused", nextFireAt: oldSlot });
+		await h.fire("session_start");
+		const panel = await openPanel(h);
+		const beforeResume = Date.now();
+		panel.handleInput("p"); // paused record → resume
+		await flushAsync();
+		const [record] = h.storeFile();
+		assert.equal(record!.status, "active");
+		assert.ok(record!.nextFireAt! >= beforeResume, "the slot starts from now, not from the stale one");
+		assert.ok(record!.nextFireAt! <= beforeResume + 30 * 60_000 + 5_000, "one 30m period is the most it can promise");
+	});
+
+	it("x deletes through the store; the emptied panel is inert, not thrown", async () => {
+		const h = harness();
+		seed(h, { id: "alpha" });
+		await h.fire("session_start");
+		const panel = await openPanel(h);
+		panel.handleInput("x");
+		await flushAsync();
+		assert.deepEqual(h.storeFile(), []);
+		assert.match(panel.view.status ?? "", /Deleted alpha/);
+		assert.doesNotThrow(() => panel.handleInput("x")); // nothing left to act on
+		assert.deepEqual(h.storeFile(), []);
+		assert.equal(panel.view.closed, false, "deleting the last record leaves the panel open on an empty list");
+	});
+
+	it("a refused action is a status line in the panel, not a throw", async () => {
+		const h = harness();
+		seed(h, { id: "broken", status: "paused", schedule: "this does not parse anymore" });
+		await h.fire("session_start");
+		const panel = await openPanel(h);
+		assert.doesNotThrow(() => panel.handleInput("p"));
+		await flushAsync();
+		assert.match(panel.view.status ?? "", /Cannot resume broken/);
+		const [record] = h.storeFile();
+		assert.equal(record!.status, "paused", "a refused resume writes nothing");
+	});
+
+	it("the row appears when the agent creates a schedule and repaints on tool_result", async () => {
+		const h = harness();
+		await h.fire("session_start");
+		assert.equal(h.widgets.length, 0, "an empty store registers no row");
+		await h.runTool("scheduled_task_create", { name: "standup", schedule: "30m", kind: "prompt", prompt: "stretch" });
+		await h.fire("tool_result", { toolName: "scheduled_task_create" });
+		const registration = h.widgets.at(-1)!;
+		assert.equal(registration.key, WIDGET_KEY);
+		assert.equal(registration.options?.placement, "aboveEditor");
+		const factory = registration.factory as (tui: unknown, theme: unknown) => { render(width: number): string[] };
+		assert.match(factory(plainTui(), panelTheme).render(80)[1]!, /standup in/);
+
+		const tui = plainTui();
+		factory(tui, panelTheme); // the widget remembers this tui for repaints
+		await h.fire("tool_result", { toolName: "scheduled_task_update" });
+		assert.equal(tui.paints.length, 1, "an agent change repaints the row without waiting for the poll");
+		const before = tui.paints.length;
+		await h.fire("tool_result", { toolName: "bash" });
+		assert.equal(tui.paints.length, before, "an unrelated tool result does not repaint the row");
+	});
+
+	it("the row is taken back when the store empties and again on shutdown", async () => {
+		const h = harness();
+		await h.fire("session_start");
+		await h.runTool("scheduled_task_create", { name: "standup", schedule: "30m", kind: "prompt", prompt: "stretch" });
+		await h.fire("tool_result", { toolName: "scheduled_task_create" });
+		assert.equal(h.widgets.at(-1)!.factory !== undefined, true);
+		await h.runTool("scheduled_task_delete", { id: "standup" });
+		await h.fire("tool_result", { toolName: "scheduled_task_delete" });
+		assert.equal(h.widgets.at(-1)!.factory, undefined, "no countdown left: the row goes back");
+		await h.runTool("scheduled_task_create", { name: "again", schedule: "1h", kind: "prompt", prompt: "x" });
+		await h.fire("tool_result", { toolName: "scheduled_task_create" });
+		assert.equal(h.widgets.at(-1)!.factory !== undefined, true, "a new countdown shows the row again");
+		await h.fire("session_shutdown");
+		assert.equal(h.widgets.at(-1)!.factory, undefined, "shutdown takes the row with it");
+	});
+});
+
