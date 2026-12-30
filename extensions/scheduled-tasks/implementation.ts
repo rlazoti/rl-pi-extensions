@@ -47,6 +47,8 @@ import {
 	type SessionSettings,
 } from "./config.js";
 import { DEFAULT_MAX_RUNS, type ScheduleKind, type ScheduleRecord } from "./types.js";
+import { PANEL_HEIGHT_PERCENT, ScheduleViewer, type ScheduleAction } from "./viewer.js";
+import { ScheduledWidget } from "./widget.js";
 
 // ── Test seams (null-gated; session-banner pattern) ──────────────────────────
 
@@ -529,19 +531,140 @@ enabled false pauses and keeps the slot; enabled true resumes and recomputes it 
 		},
 	});
 
-	// ── Wave 3 seam (surface-tui) ─────────────────────────────────────────────
-	// The `/scheduled-tasks` panel (viewer.ts) and the widget row (widget.ts)
-	// wire in HERE, inside this factory, and nowhere else:
+	// ── Wave 3 wiring (surface-tui) ────────────────────────────────────────────
+	// The `/scheduled-tasks` panel (`viewer.ts`) and the widget row (`widget.ts`)
+	// wire in HERE: both read the file through `store.load()` on every render —
+	// never a snapshot kept across turns, because another Pi process may have
+	// written — and every action goes through `store.mutate`, the same
+	// transaction rules the tools use. `pump?.tick()` after a resume is not
+	// needed: the interval picks the change up. While `guard()` returns a
+	// string, the command answers one line, like `/todos` does without a UI.
 	//
-	//   pi.registerCommand("scheduled-tasks", { ... })   // panel over `store`
-	//   ctx.ui.setWidget("scheduled-tasks", ...)         // one row over `store`
-	//
-	// Both read the file through `store` (JsonArrayStore — use `load()`; do NOT
-	// cache rows across turns: another Pi process may have written) and render
-	// with format.ts: `summarizeRecord(record, now)` for rows,
-	// `formatNextFire`, `formatRelativeTime`, `formatRunBudget`,
-	// `wakeHeaderLine`. Actions must go through `store.mutate` — the same
-	// transaction rules the tools use; `pump?.tick()` after a resume is not
-	// needed (the interval picks the change up). While `guard()` returns a
-	// string the panel answers one line, like `/todos` does without a UI.
+	// Host dispatch runs an event's handlers in registration order, so this
+	// lane's `session_start` runs after `openSession` — by then the store is
+	// open or the guard says why it is not. Nothing here touches
+	// `lastUserActivityAt`: the idle gate stays the engine's alone.
+
+	const widget = new ScheduledWidget(() => (store ? store.load().records : []));
+
+	pi.on("session_start", async (_event, ctx) => {
+		widget.setUICtx(ctx.ui);
+	});
+
+	pi.on("tool_result", async (event) => {
+		// The agent changed a schedule: repaint the row without waiting for the poll.
+		const toolName = (event as { toolName?: string }).toolName ?? "";
+		if (toolName.startsWith("scheduled_task_")) widget.update();
+	});
+
+	pi.on("session_shutdown", async () => {
+		widget.dispose();
+	});
+
+	/**
+	 * One panel action. Mirrors `scheduled_task_update`'s `enabled` rule and
+	 * `scheduled_task_delete`'s missing-id rule: pause keeps the stored slot
+	 * byte-identical (unread, for the resume); resume recomputes from now, so a
+	 * paused stretch never replays; an id gone from the file — deleted by
+	 * another process while the panel was open — is a status line, never a throw.
+	 */
+	async function panelAction(record: ScheduleRecord, action: ScheduleAction): Promise<string> {
+		const active = store;
+		if (!active) return "scheduled-tasks is not running in this session yet.";
+		const now = Date.now();
+
+		if (action === "delete") {
+			const deleted = active.mutate<boolean>((records) => {
+				const index = records.findIndex((r) => r.id === record.id);
+				if (index === -1) return { result: false, write: false };
+				records.splice(index, 1);
+				return { result: true, write: true };
+			});
+			widget.update();
+			return deleted ? `Deleted ${record.id}.` : `No scheduled task ${record.id}. It was removed elsewhere.`;
+		}
+
+		if (action === "pause") {
+			const outcome = active.mutate<{ outcome: string; runCount: number }>((records) => {
+				const live = records.find((r) => r.id === record.id);
+				if (!live) return { result: { outcome: "gone", runCount: 0 }, write: false };
+				if (live.status === "completed") return { result: { outcome: "completed", runCount: live.runCount }, write: false };
+				if (live.status === "paused") return { result: { outcome: "already", runCount: live.runCount }, write: false };
+				live.status = "paused"; // the slot is kept, unread, for the resume
+				return { result: { outcome: "paused", runCount: live.runCount }, write: true };
+			});
+			widget.update();
+			if (outcome.outcome === "paused") return `Paused ${record.id}. The slot waits; resuming starts from now.`;
+			if (outcome.outcome === "already") return `${record.id} is already paused.`;
+			if (outcome.outcome === "gone") return `No scheduled task ${record.id}. It was removed elsewhere.`;
+			return `${record.id} is completed (${outcome.runCount} runs). Create a new task to run it again.`;
+		}
+
+		const outcome = active.mutate<{ outcome: string; runCount: number; problem?: ResolveProblem }>((records) => {
+			const live = records.find((r) => r.id === record.id);
+			if (!live) return { result: { outcome: "gone", runCount: 0 }, write: false };
+			if (live.status === "completed") return { result: { outcome: "completed", runCount: live.runCount }, write: false };
+			if (live.status === "active") return { result: { outcome: "already", runCount: live.runCount }, write: false };
+			const resolved = resolveSchedule(live.schedule);
+			if (!resolved.ok) {
+				// Refused inside the transaction: nothing is written, and the human
+				// sees why the record stayed paused.
+				return {
+					result: { outcome: "invalid", runCount: live.runCount, problem: resolved.problem },
+					write: false,
+				};
+			}
+			live.status = "active";
+			// A resume never replays the paused stretch: the slot starts from now,
+			// like a fresh creation — the rule `scheduled_task_update` uses.
+			live.nextFireAt = resolved.recurrence.nextFire(now);
+			return { result: { outcome: "resumed", runCount: live.runCount }, write: true };
+		});
+		widget.update();
+		if (outcome.outcome === "resumed") return `Resumed ${record.id}. The next slot starts from now.`;
+		if (outcome.outcome === "already") return `${record.id} is already running.`;
+		if (outcome.outcome === "gone") return `No scheduled task ${record.id}. It was removed elsewhere.`;
+		if (outcome.outcome === "completed") {
+			return `${record.id} is completed (${outcome.runCount} runs). Create a new task to run it again.`;
+		}
+		return `Cannot resume ${record.id}: ${scheduleProblemText(outcome.problem as ResolveProblem, record.schedule)}`;
+	}
+
+	/** The panel over the live store file; the row budget is the overlay cap. */
+	async function showSchedulePanel(ctx: ExtensionCommandContext): Promise<void> {
+		await ctx.ui.custom<void>(
+			(tui, theme, _keybindings, done) =>
+				new ScheduleViewer(currentRecords, theme, tui, () => done(undefined), panelAction),
+			// The same constant the viewer budgets rows with: the host cuts every
+			// line past this cap, and the lines it would cut are the key hints.
+			{ overlay: true, overlayOptions: { width: "88%", maxHeight: `${PANEL_HEIGHT_PERCENT}%`, anchor: "center" } },
+		);
+	}
+
+	pi.registerCommand("scheduled-tasks", {
+		description:
+			"Open the schedule panel: pause, resume, inspect and delete the scheduled tasks in this store. Without a panel, answers the list in one message.",
+		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+			activeCtx = ctx;
+			const refusal = guard();
+			if (refusal) {
+				ctx.ui.notify(refusal, "warning");
+				return;
+			}
+			// A non-interactive run gets the same answer as one line of text, not
+			// a panel nobody can see.
+			if (ctx.mode !== "tui" || !ctx.hasUI) {
+				const records = currentRecords();
+				ctx.ui.notify(
+					records.length === 0
+						? "No scheduled tasks. Ask the agent to create one."
+						: records.map((record) => summarizeRecord(record, Date.now())).join("\n"),
+					"info",
+			);
+				return;
+			}
+			await showSchedulePanel(ctx);
+			widget.update();
+		},
+	});
 }
